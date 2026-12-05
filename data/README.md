@@ -26,6 +26,8 @@ To reproduce the full Geo-trax pipeline results in the `data/results-full/` dire
 geotrax batch data/U_video_cut.mp4 -orf data/orthophotos -osf data/segmentations -mf data/master_frames --show-lanes --plot-segmentations -vm 0 3
 ```
 
+The first run registers the master frame to the orthophoto (a few minutes) and caches the result as `data/master_frames/U_registration.json`; later runs read it. The `U.txt` in the download holds the earlier, unrefined homography and is read only with `--no-geo-refine`. See [Registration accuracy](https://rfonod.github.io/geo-trax/guides/georeference/#registration-accuracy).
+
 > **Note:** The trajectory and distribution plots generated from this 5-second sample are not statistically meaningful due to the limited sample size. Longer video clips are needed for representative results.
 
 ### GIS Export
@@ -120,7 +122,8 @@ geo-trax/
     │   ├── A.txt
     │   ├── ...
     │   ├── U.png
-    │   └── U.txt
+    │   ├── U.txt
+    │   └── U_registration.json  ← created on the first full run (refined registration cache)
     ├── orthophotos/      ← download: orthophotos.zip
     │   ├── A_center.txt
     │   ├── A.png
