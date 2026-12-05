@@ -20,7 +20,6 @@ python -m pip install geo-trax
 
 | Extra | Adds | Install |
 |---|---|---|
-| `sahi` | SAHI sliced inference for small objects (`--sahi`) | `python -m pip install 'geo-trax[sahi]'` |
 | `export` | ONNX model export | `python -m pip install 'geo-trax[export]'` |
 | `dev` | Test and lint tooling | `python -m pip install 'geo-trax[dev]'` |
 
@@ -43,7 +42,7 @@ geotrax export path/to/DATASET/                               # GIS layers for Q
 
 ## Where to go next
 
-- **[Guides](guides/batch.md)**: one page per pipeline stage; setting up [configuration](guides/configuration.md) and [your own data](guides/own-data.md); and topics: [detection and tracking](guides/detection-tracking.md), feature detectors, SAHI and GPU acceleration.
+- **[Guides](guides/batch.md)**: one page per pipeline stage; setting up [configuration](guides/configuration.md) and [your own data](guides/own-data.md); and topics: [detection and tracking](guides/detection-tracking.md), feature detectors, tiled inference and GPU acceleration.
 - **[Config reference](reference/config/index.md)**: every key of the pipeline config with its default, generated from the shipped file.
 - **[CLI reference](reference/cli/index.md)**: every flag of every `geotrax` subcommand and the config key it overrides.
 - **[API reference](reference/api/index.md)**: the registration, config and file helpers that the stages share.

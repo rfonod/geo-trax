@@ -109,9 +109,13 @@ Turn raw DJI drone footage and flight logs into clean, per-location clips for th
 session directory into a single `0_merged.mp4` / `0_merged.srt` pair, handling the DJI counter
 reset and `_trimmed` conventions. Configurable video extension and output stem; can process one
 session or sweep an entire tree. Previously merged `<output_stem>.*` files are never re-read as
-input. A flight without a usable SRT is tolerated only at the end of a session: anywhere else it
-would shift the telemetry of every later flight, so that session's SRT is not merged. (Developed for
-Songdo, but assumes only DJI conventions.)
+input. The merged SRT holds exactly one entry per merged video frame: every frame a clip's SRT does
+not log (a DJI clip's last frame, a cut-off or missing SRT) gets a placeholder entry marked
+`[color_md : unlogged]`, timed on from the last logged frame at the frame rate, so no clip's
+telemetry is shifted onto the wrong frames (before v1.7.0, the frames of a flight's k-th clip
+carried the entry of the frame k later). A clip whose SRT does not hold one entry fewer than its
+frames, `COPIED` logs, and every jump of the drone's clock (`--jump-ms`) are reported. (Developed
+for Songdo, but assumes only DJI conventions.)
 
 ```bash
 python tools/merge_videos_and_logs.py /path/to/RAW --output-dir /path/to/PROCESSED
@@ -121,8 +125,10 @@ python tools/merge_videos_and_logs.py /path/to/RAW --output-dir /path/to/PROCESS
 ### `cut_merged_videos_and_logs.py`
 
 🟢 **General** — Cuts merged video + SRT files into per-location clips per a cuts specification,
-converting SRT records into per-clip CSV flight logs. Location names come from a user-supplied
-JSON map (not hardcoded); also `--dry-run` preview and `--cleanup` to delete merged sources.
+converting SRT records into per-clip CSV flight logs (entry n of the merged SRT is frame n of the
+merged video). Location names come from a user-supplied JSON map (not hardcoded); also `--dry-run`
+preview and `--cleanup` to delete merged sources. Reports a merged SRT written before v1.7.0 (one
+entry fewer per clip; merge it again), and the clock jumps that each cut follows or contains.
 
 ```bash
 python tools/cut_merged_videos_and_logs.py /path/to/PROCESSED \

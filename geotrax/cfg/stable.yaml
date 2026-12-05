@@ -100,17 +100,6 @@ extraction:
   min_track_length: 3   # Discard tracks shorter than this many frames; [1, inf)
   interpolate: false    # Fill per-track frame gaps with linear interpolation; adds is_interpolated column to output — CLI: --interpolate / --no-interpolate
   class_conf: null      # Per-class confidence thresholds, e.g. {1: 0.15, 2: 0.4}; unlisted classes keep ultralytics -> conf; null = one global threshold — set via --set class_conf='{2: 0.4}'
-  sahi:                 # Slicing Aided Hyper Inference: sliced detection for small objects (requires: python -m pip install 'geo-trax[sahi]'); ~10x the per-frame detection cost on 4K with the defaults below (3 x 3 slices plus a full-frame pass)
-    enable: false                    # Run detection on overlapping frame slices and merge the results — CLI: --sahi / --no-sahi
-    slice_height: 1080               # Slice height [px]; default = half of a 4K frame height; [1, inf)
-    slice_width: 1920                # Slice width [px]; default = half of a 4K frame width; [1, inf)
-    overlap_height_ratio: 0.2        # Vertical overlap between adjacent slices, as a fraction of slice height; [0.0, 1.0)
-    overlap_width_ratio: 0.2         # Horizontal overlap between adjacent slices, as a fraction of slice width; [0.0, 1.0)
-    perform_standard_pred: true      # Also run one full-frame prediction and merge it with the sliced detections (catches large objects)
-    postprocess_type: GREEDYNMM      # Strategy for merging overlapping slice detections; choices: [GREEDYNMM, NMM, NMS]
-    postprocess_match_metric: IOS    # Overlap metric used by the merge step; choices: [IOS, IOU]
-    postprocess_match_threshold: 0.5 # Overlap threshold above which two detections are merged; [0.0, 1.0]
-    class_agnostic: true             # Merge overlapping detections across classes (mirrors ultralytics -> agnostic_nms)
   dimension_estimation:
     gsd: 0.0545     # Ground sample distance [m/px]; ~0.055 for DJI Mavic 3 at 140–150 m altitude, 4K resolution; used only to convert r0 to pixels; (0, inf)
     eps: 4          # Visibility margin [px]; bounding boxes closer than this to any frame edge are excluded; [0, inf)
@@ -288,7 +277,7 @@ ultralytics:
   # Model — set in the 'extraction:' section above (extraction -> model); accepts a local path or an hf:// reference — CLI: --model
   data:         # (str, optional) path to dataset file (e.g. coco8.yaml) or classification directory/name
   imgsz: 1920   # (int | list) inference image size (square int, or [h,w])
-  device:       # (int | str | list) detection compute device; blank = auto (CUDA/GPU when available, else CPU); 0/[0,1,2,3] for CUDA, 'npu:0' Ascend, 'xpu:0' Intel, 'cpu'/'mps', or -1/[-1,-1] to auto-select idle GPUs
+  device:       # (int | str | list) detection compute device; blank = auto (CUDA when available, else Apple's GPU 'mps', which geo-trax picks since Ultralytics does not, else CPU); 0/[0,1,2,3] for CUDA, 'npu:0' Ascend, 'xpu:0' Intel, 'cpu'/'mps', or -1/[-1,-1] to auto-select idle GPUs
 
   # Detection / inference
   conf: 0.25          # (float) object confidence threshold for detection; [0.0, 1.0] — CLI: --conf
@@ -297,6 +286,8 @@ ultralytics:
   classes: [0,1,2,3]  # (int | list[int]) filter by class id(s); 0=car, 1=bus, 2=truck, 3=motorcycle — CLI: --classes
   augment: false      # (bool) apply test-time augmentation during prediction
   agnostic_nms: true  # (bool) class-agnostic NMS
+  tile: false         # (bool | int | list) detect on overlapping windows of each frame and merge them, for vehicles smaller than the model was trained on (size windows to its training scale; default model: about 210 m of ground wide, e.g. [1080, 1920] for 4K from about 300 m, none at 140-150 m): false = whole frame; true = imgsz windows; an int = square window, [h, w] = rectangular window, in source pixels (e.g. [1080, 1920], a quarter of a 4K frame); each window is inferred at imgsz, batch windows at a time, and the windows are merged by NMS with iou, agnostic_nms and max_det — CLI: --tile H W / --tile / --no-tile
+  tile_overlap: 0.5   # (float) fraction of each window shared with its neighbour; [0.0, 1.0); a vehicle shorter than the overlap in pixels is always seen whole by one window. 0.5 is a margin for windows smaller than the training scale and adds no windows to the [1080, 1920] grid on 4K, which stays 3 x 3 (Ultralytics' own default is 0.2)
   dnn: false          # (bool) use OpenCV DNN for ONNX inference
   vid_stride: 1       # (int) read every Nth frame for video sources
   stream_buffer: false # (bool) true buffers all frames; false keeps the most recent frame
@@ -337,7 +328,7 @@ ultralytics:
   epochs: 200          # (int) number of epochs to train for
   time:                # (float, optional) max training hours; overrides epochs if set
   patience: 50         # (int) early stop after N epochs without improvement
-  batch: 8             # (int | float) batch size as int, -1 for AutoBatch, or a float in (0.0, 1.0) for a GPU memory fraction
+  batch: 8             # (int | float) training batch size as int, -1 for AutoBatch, or a float in (0.0, 1.0) for a GPU memory fraction; with tile, also the number of windows inferred together
   save_period: -1      # (int) save checkpoint every N epochs; disabled if < 1
   cache: false         # (bool | str) cache images in RAM ('ram') or on 'disk'; false disables
   workers: 8           # (int) dataloader workers (per RANK if DDP)

@@ -79,23 +79,21 @@ python -m pip install -e .         # pip
 # poetry install                   # Poetry (auto-manages its own virtualenv; skip the venv step)
 ```
 
-**Optional dependency groups** (development/testing tools, ONNX export, SAHI sliced inference, documentation site):
+**Optional dependency groups** (development/testing tools, ONNX export, documentation site):
 
 ```bash
 python -m pip install -e '.[dev]'      # development + test tooling
 python -m pip install -e '.[export]'   # ONNX export dependencies
-python -m pip install -e '.[sahi]'     # SAHI sliced inference for small-object detection (--sahi)
 python -m pip install -e '.[docs]'     # documentation site: mkdocs serve / mkdocs build --strict
 # uv pip install -e '.[dev]'           # uv equivalents
 # poetry install --extras dev          # Poetry equivalents
 # poetry install --extras export
-# poetry install --extras sahi
 # poetry install --extras docs
 ```
 
-Installed geo-trax from PyPI rather than a checkout? Use the non-editable form instead: `python -m pip install 'geo-trax[dev]'` (likewise `'geo-trax[export]'`, `'geo-trax[sahi]'`). Running the tests and the linter and building the documentation site are covered in the [Development guide](https://rfonod.github.io/geo-trax/development/).
+Installed geo-trax from PyPI rather than a checkout? Use the non-editable form instead: `python -m pip install 'geo-trax[dev]'` (likewise `'geo-trax[export]'`). Running the tests and the linter and building the documentation site are covered in the [Development guide](https://rfonod.github.io/geo-trax/development/).
 
-**Optional CUDA for image matching.** The stabilization (`--stab-gpu`) and georeferencing (`--geo-gpu`) steps can be CUDA-accelerated on top of a source-built OpenCV. Installing into such an environment needs care so the CPU OpenCV wheels do not overwrite your build; see [GPU acceleration](#gpu-acceleration). (Object *detection* already uses CUDA automatically when available.)
+**Optional CUDA for image matching.** The stabilization (`--stab-gpu`) and georeferencing (`--geo-gpu`) steps can be CUDA-accelerated on top of a source-built OpenCV. Installing into such an environment needs care so the CPU OpenCV wheels do not overwrite your build; see [GPU acceleration](#gpu-acceleration). (Object *detection* already uses CUDA automatically when available, or Apple's GPU on a Mac.)
 
 </details>
 
@@ -120,7 +118,7 @@ Run `geotrax -h` or `geotrax batch -h` for all options. The scale-up commands ab
 <details>
 <summary><b>📋 Full Feature Overview</b></summary>
 
-- **Detection**: YOLOv8s on aerial BEV imagery; detects car (incl. vans), bus, truck, and motorcycle; optional per-class confidence thresholds (`extraction.class_conf`) and [SAHI](https://github.com/obss/sahi) sliced inference for improved small-object recall (`--sahi`).
+- **Detection**: YOLOv8s on aerial BEV imagery; detects car (incl. vans), bus, truck, and motorcycle; optional per-class confidence thresholds (`extraction.class_conf`) and tiled inference on overlapping windows for footage from higher altitudes (`--tile`).
 - **Tracking**: six multi-object trackers (BoT-SORT default; see [Tracking](#tracking)); optional per-track frame-gap interpolation.
 - **Stabilization**: homography-based trajectory correction via [Stabilo](https://github.com/rfonod/stabilo) ⚖️, tuned with [Stabilo-Optimize](https://github.com/rfonod/stabilo-optimize) 🎛️; optional CUDA acceleration (`--stab-gpu`).
 - **Georeferencing**: frame-to-orthophoto registration; outputs lat/lon, local CRS, speed, acceleration, and lane assignment per vehicle; optional CUDA acceleration (`--geo-gpu`).
@@ -202,16 +200,17 @@ geotrax extract video.mp4 --set 'class_conf={1: 0.15, 2: 0.4}'   # or set extrac
 
 Each detection is held to the threshold of its own class *before* it reaches the tracker, so rejected boxes never start or extend a track; with `class_conf: null` (the default) extraction is unchanged. The [Detection and tracking guide](https://rfonod.github.io/geo-trax/guides/detection-tracking/#confidence-thresholds) explains how the thresholds interact with the per-track class vote and with `ultralytics.max_det`.
 
-### Small-Object Detection with SAHI
+<a id="small-object-detection-with-sahi"></a>
 
-For footage where vehicles are near the detection floor (higher altitudes, sub-4K sensors), the extraction stage can optionally run [SAHI](https://github.com/obss/sahi) sliced inference: each frame is split into overlapping slices, the detector runs on every slice (plus one full-frame pass), and the results are merged before tracking. This substantially improves tiny-object recall, at a cost that grows with the number of slices. On 4K footage the default 1920 x 1080 slices with 20% overlap form a 3 x 3 grid, because two overlapping slices cover only 3456 of the 3840 px; that is nine passes plus the full-frame pass, roughly 10x the per-frame detection cost. Slightly larger slices give a 2 x 2 grid at about half that cost; see the [SAHI guide](https://rfonod.github.io/geo-trax/guides/sahi/#slice-grid).
+### Small-Object Detection with Tiling
+
+When vehicles are smaller in the frame than the detector was trained on, such as 4K footage from higher than about 150 m with the default model, the extraction stage can run the detector on overlapping windows of each frame instead of on the whole frame, using Ultralytics' native tiling; the windows' detections are merged before the per-class thresholds and the tracker. Size the windows to the model's training scale: for the default model, about 210 m of ground wide, e.g. 1080 x 1920 px (a 3 x 3 grid, nine detection passes per frame) for 4K from about 300 m. Smaller windows are not better: on the default model's own 140-150 m footage, tiling lowers the confidence of the smallest vehicles.
 
 ```bash
-geotrax extract video.mp4 --sahi     # also available on 'geotrax batch'
-geotrax extract video.mp4 --sahi --set sahi.slice_width=2160 --set sahi.slice_height=1215   # 2 x 2 grid on 4K
+geotrax extract video.mp4 --tile 1080 1920     # 4K from about 300 m; also on 'geotrax batch'
 ```
 
-SAHI is an optional extra (`python -m pip install 'geo-trax[sahi]'`); without it, the run stops at once with the install command for your setup. It supports YOLO models only and cannot be combined with the `tracktrack` tracker or with ReID model `auto`. The [SAHI guide](https://rfonod.github.io/geo-trax/guides/sahi/) covers the slicing and merge settings and which detection settings still apply.
+Tiling needs no extra package and works with every tracker, ReID setting and model type. The [tiling guide](https://rfonod.github.io/geo-trax/guides/tiling/) covers how to size the windows, measured recall and speed, large vehicles at window seams, merging, and moving from the SAHI mode of geo-trax 1.3 to 1.6 (its `--sahi` flag and `extraction.sahi` block still work, with a warning, until v2.0.0).
 
 ### Custom Model Training
 
@@ -255,7 +254,7 @@ Orthophotos are required; lane/road-section segmentations and per-location maste
 
 ## GPU acceleration
 
-Object **detection** already runs on CUDA automatically whenever a compatible GPU and PyTorch build are present (via the `ultralytics.device` config key, auto by default). The **stabilization** (`--stab-gpu`) and **georeferencing** (`--geo-gpu`) image-matching steps can *optionally* be CUDA-accelerated too, through [Stabilo](https://github.com/rfonod/stabilo). This needs a CUDA-enabled OpenCV build and is Linux/Windows only. Stabilo accelerates the **ORB** detector only, so `--geo-gpu` additionally requires `--geo-detector orb`; there is no CPU fallback, so requesting GPU without a working CUDA device raises an error.
+Object **detection** already runs on CUDA automatically whenever a compatible GPU and PyTorch build are present, and on Apple's GPU (`mps`) on a Mac (via the `ultralytics.device` config key, auto by default). The **stabilization** (`--stab-gpu`) and **georeferencing** (`--geo-gpu`) image-matching steps can *optionally* be CUDA-accelerated too, through [Stabilo](https://github.com/rfonod/stabilo). This needs a CUDA-enabled OpenCV build and is Linux/Windows only. Stabilo accelerates the **ORB** detector only, so `--geo-gpu` additionally requires `--geo-detector orb`; there is no CPU fallback, so requesting GPU without a working CUDA device raises an error.
 
 > The learning-based detectors use a separate torch device (`--stab-device` / `--geo-device`) instead; see [Feature detectors](https://rfonod.github.io/geo-trax/guides/feature-detectors/#acceleration). The two cannot be combined.
 
@@ -366,7 +365,7 @@ Because only the leading letters matter, the same context can instead be packed 
 
 The `tools/` directory provides the wrangling scripts that take you from raw footage to pipeline-ready clips (see [`tools/README.md`](tools/README.md) for the full index):
 
-1. **Merge** the recorded video segments and their logs into one video + log per flight session → [`tools/merge_videos_and_logs.py`](tools/merge_videos_and_logs.py)
+1. **Merge** the recorded video segments and their logs into one video + log per flight session, with exactly one log entry per frame (since v1.7.0; earlier merges shifted each later segment's log by one frame per segment before it) and clock jumps reported → [`tools/merge_videos_and_logs.py`](tools/merge_videos_and_logs.py)
 2. **Cut** each merged flight into per-location clips: list the start/end frames of each stable hover in `0_merged.txt`, then split (converting the DJI SRT log to a per-clip CSV) → [`tools/cut_merged_videos_and_logs.py`](tools/cut_merged_videos_and_logs.py)
 3. **QA / repair** the cut logs → [`tools/find_cut_video_issues.py`](tools/find_cut_video_issues.py), [`tools/fix_timestamp_anomalies.py`](tools/fix_timestamp_anomalies.py), [`tools/interpolate_missing_timestamps.py`](tools/interpolate_missing_timestamps.py)
 4. **Build the georeferencing assets**: orthophoto cut-outs per location → [`tools/subset_orthophoto.py`](tools/subset_orthophoto.py); master frames → [`tools/find_master_frames.py`](tools/find_master_frames.py); lane segmentations are drawn manually, with overlays rendered via [`tools/viz_segmentations.py`](tools/viz_segmentations.py)
@@ -409,7 +408,7 @@ If you use **Geo-trax** in your research or software, please cite:
   author = {Fonod, Robert},
   title = {Geo-trax: A Comprehensive Framework for Georeferenced Vehicle Trajectory Extraction from Drone Imagery},
   year = {2026},
-  month = nov,
+  month = dec,
   version = {1.x.x},
   license = {MIT},
   doi = {10.5281/zenodo.12119542},

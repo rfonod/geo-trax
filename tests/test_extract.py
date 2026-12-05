@@ -5,8 +5,6 @@
 
 import argparse
 import logging
-import sys
-import types
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -16,7 +14,6 @@ import pytest
 import torch
 import yaml
 from ultralytics.engine.results import Results
-from ultralytics.trackers.bot_sort import BOTSORT
 
 from geotrax.extract import (
     ClassConf,
@@ -24,17 +21,13 @@ from geotrax.extract import (
     aggregate_results,
     calculate_unique_classes,
     class_conf_mask,
-    create_manual_tracker,
-    detect_frame_sahi,
     estimate_vehicle_dimensions,
     interpolate_tracks,
-    load_sahi_detector,
     make_class_conf_callback,
     postprocess_tracks,
     remove_short_tracks,
     resolve_class_conf,
-    sahi_predictions_to_boxes,
-    validate_sahi_tracker,
+    resolve_detection_device,
 )
 from geotrax.utils.config_utils import load_config
 from geotrax.utils.constants import DEFAULT_TRACK_BUFFER
@@ -81,129 +74,44 @@ def test_stab_detector_rejects_unknown_value():
         _parse_processing(['--stab-device', 'tpu'])
 
 
-def test_sahi_flag_defaults_to_none():
+def test_tile_flag_defaults_to_none():
+    assert _parse_processing([]).tile is None
+
+
+@pytest.mark.parametrize(('argv', 'expected'), [
+    (['--tile'], True),
+    (['--tile', '1280'], 1280),
+    (['--tile', '1080', '1920'], [1080, 1920]),
+    (['--no-tile'], False),
+])
+def test_tile_flag_maps_onto_the_ultralytics_tile_forms(argv, expected):
+    assert _parse_processing(argv).tile == expected
+
+
+@pytest.mark.parametrize('argv', [['--tile', '1', '2', '3'], ['--tile', '0'], ['--tile', '-640']])
+def test_tile_flag_rejects_invalid_sizes(argv):
+    with pytest.raises(SystemExit):
+        _parse_processing(argv)
+
+
+def test_tile_flag_names_an_input_path_it_swallowed(capsys):
+    """--tile takes every value after it, so a bare --tile before the video receives the path."""
+    with pytest.raises(SystemExit):
+        _parse_processing(['--tile', 'video.mp4'])
+    err = capsys.readouterr().err
+    assert "'video.mp4' is not a window size" in err and 'put the input path before it' in err
+
+
+def test_deprecated_sahi_flag_still_parses():
+    assert _parse_processing(['--sahi']).sahi is True
+    assert _parse_processing(['--no-sahi']).sahi is False
     assert _parse_processing([]).sahi is None
 
 
-def test_sahi_flag_parses():
-    assert _parse_processing(['--sahi']).sahi is True
-    assert _parse_processing(['--no-sahi']).sahi is False
-
-
-# --- SAHI helpers -------------------------------------------------------------
-
-def _make_sahi_pred(x1, y1, x2, y2, score, cls):
-    # Duck-typed stand-in for a sahi ObjectPrediction; no sahi install needed.
-    return SimpleNamespace(
-        bbox=SimpleNamespace(to_xyxy=lambda: [x1, y1, x2, y2]),
-        score=SimpleNamespace(value=score),
-        category=SimpleNamespace(id=cls),
-    )
-
-
-def test_sahi_predictions_to_boxes_converts_and_filters_classes():
-    preds = [_make_sahi_pred(10, 20, 30, 60, 0.9, 2), _make_sahi_pred(0, 0, 10, 10, 0.5, 7)]
-    boxes = sahi_predictions_to_boxes(preds, (1080, 1920), classes=[0, 1, 2, 3])
-    assert len(boxes) == 1  # class 7 filtered out
-    np.testing.assert_allclose(boxes.xywh.numpy(force=True), [[20, 40, 20, 40]])  # xyxy -> center xywh
-    assert boxes.cls.item() == 2
-    assert boxes.conf.item() == pytest.approx(0.9)
-    assert boxes.id is None  # detections carry no track IDs yet
-
-
-def test_sahi_predictions_to_boxes_no_class_filter_keeps_all():
-    preds = [_make_sahi_pred(10, 20, 30, 60, 0.9, 2), _make_sahi_pred(0, 0, 10, 10, 0.5, 7)]
-    assert len(sahi_predictions_to_boxes(preds, (1080, 1920), classes=None)) == 2
-
-
-def test_sahi_predictions_to_boxes_empty():
-    boxes = sahi_predictions_to_boxes([], (1080, 1920), classes=[0, 1, 2, 3])
-    assert len(boxes) == 0
-
-
-def _fake_sahi_modules(prediction_result):
-    sahi_mod = types.ModuleType('sahi')
-    sahi_mod.AutoDetectionModel = SimpleNamespace(from_pretrained=lambda **kwargs: None)
-    predict_mod = types.ModuleType('sahi.predict')
-    predict_mod.get_sliced_prediction = lambda *a, **k: prediction_result
-    sahi_mod.predict = predict_mod
-    return {'sahi': sahi_mod, 'sahi.predict': predict_mod}
-
-
-def _default_sahi_cfg(enable=True):
-    return {
-        'enable': enable, 'slice_height': 1080, 'slice_width': 1920,
-        'overlap_height_ratio': 0.2, 'overlap_width_ratio': 0.2,
-        'perform_standard_pred': True, 'postprocess_type': 'GREEDYNMM',
-        'postprocess_match_metric': 'IOS', 'postprocess_match_threshold': 0.5,
-        'class_agnostic': True,
-    }
-
-
-def test_detect_frame_sahi_maps_tracker_output_to_boxes():
-    prediction = SimpleNamespace(
-        object_prediction_list=[_make_sahi_pred(10, 20, 30, 60, 0.9, 2)],
-        durations_in_seconds={'slice': 0.001, 'prediction': 0.002},
-    )
-    tracker = SimpleNamespace(update=lambda det, img: np.array([[10, 20, 30, 60, 5, 0.9, 2, 0]]))
-    frame = np.zeros((108, 192, 3), dtype=np.uint8)
-    with patch.dict(sys.modules, _fake_sahi_modules(prediction)):
-        boxes, speed = detect_frame_sahi(None, tracker, frame, _default_sahi_cfg(), classes=[0, 1, 2, 3])
-    assert boxes.id.item() == 5
-    np.testing.assert_allclose(boxes.xywh.numpy(force=True), [[20, 40, 20, 40]])
-    assert boxes.cls.item() == 2
-    assert boxes.conf.item() == pytest.approx(0.9)
-    assert set(speed) == {'preprocess', 'inference', 'postprocess'}  # keys used by update_progress_bar
-
-
-def test_detect_frame_sahi_keeps_detections_when_tracker_returns_nothing():
-    # Mirrors ultralytics: with no confirmed tracks, the raw detections survive with id None
-    # (written as -1 downstream) instead of dropping the frame.
-    prediction = SimpleNamespace(
-        object_prediction_list=[_make_sahi_pred(10, 20, 30, 60, 0.9, 2)],
-        durations_in_seconds={},
-    )
-    tracker = SimpleNamespace(update=lambda det, img: np.empty((0, 8)))
-    frame = np.zeros((108, 192, 3), dtype=np.uint8)
-    with patch.dict(sys.modules, _fake_sahi_modules(prediction)):
-        boxes, _ = detect_frame_sahi(None, tracker, frame, _default_sahi_cfg(), classes=None)
-    assert len(boxes) == 1
-    assert boxes.id is None
-
-
-def test_create_manual_tracker_botsort_from_default_config():
-    full = load_config('default', logger)
-    tracker = create_manual_tracker({'tracker_active': 'botsort', 'tracker_params': full['tracker']['botsort']})
-    assert isinstance(tracker, BOTSORT)
-
-
-def test_validate_sahi_tracker_rejects_tracktrack():
-    with pytest.raises(ValueError, match='tracktrack'):
-        validate_sahi_tracker({'tracker_active': 'tracktrack', 'tracker_params': {}})
-
-
-def test_validate_sahi_tracker_rejects_auto_reid():
-    with pytest.raises(ValueError, match='ReID'):
-        validate_sahi_tracker({'tracker_active': 'botsort', 'tracker_params': {'with_reid': True, 'model': 'auto'}})
-
-
-def test_validate_sahi_tracker_accepts_botsort_defaults():
-    validate_sahi_tracker({'tracker_active': 'botsort', 'tracker_params': {'with_reid': False, 'model': 'auto'}})
-
-
-def test_load_sahi_detector_missing_dependency_exits(caplog):
-    config = {'model': 'no/such/model.pt', 'conf': 0.25, 'device': None, 'imgsz': 1920}
-    with patch.dict(sys.modules, {'sahi': None}), caplog.at_level(logging.CRITICAL):
-        with pytest.raises(SystemExit):
-            load_sahi_detector(config, logger)
-    assert any("geo-trax[sahi]" in r.message for r in caplog.records)
-
-
-def test_load_sahi_detector_rejects_multi_gpu_device_list():
-    config = {'model': 'no/such/model.pt', 'conf': 0.25, 'device': [0, 1], 'imgsz': 1920}
-    with patch.dict(sys.modules, _fake_sahi_modules(None)):
-        with pytest.raises(ValueError, match='Multi-GPU'):
-            load_sahi_detector(config, logger)
+def test_deprecated_sahi_flag_is_hidden_from_help():
+    parser = argparse.ArgumentParser()
+    add_processing_args(parser)
+    assert '--sahi' not in parser.format_help()
 
 
 def test_remove_short_tracks_drops_below_min_length():
@@ -674,70 +582,47 @@ def test_class_conf_callback_can_drop_every_box():
     assert len(predictor.results[0].boxes) == 0
 
 
-def test_class_conf_callback_filters_the_tracktrack_loose_nms_pass():
+def test_class_conf_callback_filters_the_tracktrack_loose_detections():
     predictor = _fake_predictor([[0, 0, 10, 10, 0.9, 0]])
-    loose = _fake_predictor([[0, 0, 10, 10, 0.9, 0], [50, 50, 60, 60, 0.5, 2]]).results
-    calls = []
-
-    def orig_postprocess(*args, **kwargs):
-        calls.append(kwargs)
-        return loose
-
-    predictor._orig_postprocess = orig_postprocess
-    callback = make_class_conf_callback(ClassConf(0.25, 0.25, {2: 0.6}))
-    callback(predictor)
-    callback(predictor)
-    results = predictor._orig_postprocess(None, None, None, iou=0.95)
-    assert calls == [{'iou': 0.95}]
-    np.testing.assert_array_equal(results[0].boxes.cls.numpy(force=True), [0])
+    loose = _fake_predictor([[0, 0, 10, 10, 0.9, 0], [50, 50, 60, 60, 0.5, 2]]).results[0]
+    predictor.results[0]._loose = (loose, 0.95)
+    make_class_conf_callback(ClassConf(0.25, 0.25, {2: 0.6}))(predictor)
+    kept, iou = predictor.results[0]._loose
+    np.testing.assert_array_equal(kept.boxes.cls.numpy(force=True), [0])
+    assert iou == 0.95
 
 
-def test_sahi_predictions_to_boxes_applies_class_conf():
-    preds = [
-        _make_sahi_pred(0, 0, 10, 10, 0.3, 0),
-        _make_sahi_pred(0, 0, 10, 10, 0.5, 2),
-        _make_sahi_pred(0, 0, 10, 10, 0.7, 2),
-    ]
-    boxes = sahi_predictions_to_boxes(preds, (1080, 1920), classes=None, class_conf=ClassConf(0.25, 0.25, {2: 0.6}))
-    np.testing.assert_allclose(boxes.conf.numpy(force=True), [0.3, 0.7])
-
-
-def test_sahi_predictions_to_boxes_without_class_conf_is_unchanged():
-    preds = [_make_sahi_pred(0, 0, 10, 10, 0.5, 2)]
-    boxes = sahi_predictions_to_boxes(preds, (1080, 1920), classes=None, class_conf=ClassConf(0.25, 0.25, None))
-    assert len(boxes) == 1
-
-
-def test_detect_frame_sahi_filters_before_tracker_update():
-    prediction = SimpleNamespace(
-        object_prediction_list=[_make_sahi_pred(10, 20, 30, 60, 0.5, 2), _make_sahi_pred(10, 20, 30, 60, 0.9, 0)],
-        durations_in_seconds={},
-    )
-    seen = []
-
-    def update(det, img):
-        seen.append(len(det))
-        return np.empty((0, 8))
-
-    tracker = SimpleNamespace(update=update)
-    frame = np.zeros((108, 192, 3), dtype=np.uint8)
-    with patch.dict(sys.modules, _fake_sahi_modules(prediction)):
-        boxes, _ = detect_frame_sahi(None, tracker, frame, _default_sahi_cfg(), classes=None,
-                                     class_conf=ClassConf(0.25, 0.25, {2: 0.6}))
-    assert seen == [1]
-    assert boxes.cls.item() == 0
-
-
-def test_load_sahi_detector_uses_lowered_conf():
-    captured = {}
-    modules = _fake_sahi_modules(None)
-    modules['sahi'].AutoDetectionModel = SimpleNamespace(from_pretrained=lambda **kwargs: captured.update(kwargs))
-    config = {'model': 'no/such/model.pt', 'conf': 0.25, 'device': 'cpu', 'imgsz': 1920}
-    with patch.dict(sys.modules, modules), patch('geotrax.extract.check_yolo'):
-        load_sahi_detector(config, logger, conf=0.1)
-    assert captured['confidence_threshold'] == pytest.approx(0.1)
+def test_class_conf_callback_keeps_the_loose_detections_on_a_filtered_result():
+    """Results indexing drops `_loose`; without it tracktrack silently skips its recovery step."""
+    predictor = _fake_predictor([[0, 0, 10, 10, 0.9, 0], [0, 0, 10, 10, 0.5, 2]])
+    loose = _fake_predictor([[0, 0, 10, 10, 0.9, 0], [50, 50, 60, 60, 0.3, 0]]).results[0]
+    predictor.results[0]._loose = (loose, 0.95)
+    make_class_conf_callback(ClassConf(0.25, 0.25, {2: 0.6}))(predictor)
+    result = predictor.results[0]
+    np.testing.assert_array_equal(result.boxes.cls.numpy(force=True), [0])
+    np.testing.assert_allclose(result._loose[0].boxes.conf.numpy(force=True), [0.9, 0.3])
 
 
 @pytest.mark.parametrize('preset', ['default', 'confident', 'lenient', 'stable'])
 def test_presets_ship_class_conf_disabled(preset):
     assert load_config(preset, logger)['extraction']['class_conf'] is None
+
+
+# --- detection device ----------------------------------------------------------------------------
+
+@pytest.mark.parametrize(('device', 'cuda', 'mps', 'expected'), [
+    (None, False, True, 'mps'),
+    ('', False, True, 'mps'),
+    (None, True, True, None),
+    (None, False, False, None),
+    ('cpu', False, True, 'cpu'),
+    (0, False, True, 0),
+    ([0, 1], True, False, [0, 1]),
+])
+def test_an_empty_detection_device_falls_back_to_apple_gpu_only_without_cuda(device, cuda, mps, expected):
+    """Ultralytics never picks 'mps' by itself; an explicit device, 'cpu' included, is kept."""
+    cfg = {'device': device}
+    with patch('torch.cuda.is_available', return_value=cuda), \
+            patch('torch.backends.mps.is_available', return_value=mps):
+        resolve_detection_device(cfg, logging.getLogger(__name__))
+    assert cfg['device'] == (device if expected is None else expected)

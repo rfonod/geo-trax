@@ -69,7 +69,7 @@ python -m pip install geo-trax   # or python -m pip install -e . from a source c
 
 | Stage | How | Notes |
 |-------|-----|-------|
-| Detection | automatic | `ultralytics.device` (auto = CUDA when available) |
+| Detection | automatic | `ultralytics.device` (empty = CUDA when available, else Apple's `mps`, else CPU) |
 | Stabilization | `--stab-gpu` | works out of the box (default detector is ORB) |
 | Georeferencing | `--geo-gpu --geo-detector orb` | ORB is required; RootSIFT is not CUDA-accelerated |
 

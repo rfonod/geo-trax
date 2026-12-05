@@ -45,6 +45,9 @@ Options:
                                If omitted, all cuts are labeled 'unknown'.
   -nf, --name-filter <str>   : Keyword in the video filename used to identify merged sessions
                                (default: 'merged'). Case-insensitive substring match.
+  -jm, --jump-ms <float>     : Report a step of the drone clock between two consecutive logged
+                               frames below 0 or above this many milliseconds as a clock jump
+                               (default: 100).
   --cleanup                  : Delete all merged source files (video + SRT flight log) after all
                                cuts are complete; prompts for confirmation before deleting (default: off).
   -dr, --dry-run             : Simulate the full pipeline without writing any files or running
@@ -117,6 +120,27 @@ Directory structure:
               └── 0_merged.txt
 
 Notes:
+- Entry n of the merged SRT is taken as frame n of the merged video. merge_videos_and_logs.py
+  from geo-trax 1.7.0 on writes the log that way, with a placeholder entry ([color_md :
+  unlogged]) for every frame the drone did not log, such as each clip's last frame. A log
+  merged by an earlier version has one entry fewer per clip and no placeholders: this is
+  detected (by comparing the log with the merged video's frame count) and reported, since
+  the frames of a flight's k-th clip then carry the entry of the frame k later. Merge such
+  sessions again with merge_videos_and_logs.py --overwrite.
+- Placeholder and COPIED entries keep the position of the entry they were counted from, so
+  they are left out of the GPS centroid that picks a cut's location label, like 'dummy'
+  entries. The CSV's color_md column shows which frames they are.
+- Clock jumps: the drone's clock sometimes jumps (by up to several seconds in the Songdo
+  logs). The jumps of the whole flight are found in the merged SRT, and each cut is
+  reported with the jumps before it (its times are on the clock after them, so they are
+  shifted by their sum relative to the flight's start) and inside it (its times change
+  time base there). The CSV keeps the times as logged; correcting them is a policy choice
+  left to the user. Options: keep them as logged (each cut is on the clock as it ran);
+  count the frames after a jump inside a cut on from the frame before it at the frame
+  rate, so the cut keeps one time base (what Songdo Traffic v3 does); or, for Mavic 3
+  clips, use the monotonic per-frame clock of the MP4's 'djmd' metadata stream, which runs
+  on through recording pauses and sizes every jump, to re-time the frames on one base.
+  tools/fix_timestamp_anomalies.py re-cuts around large jumps inside a cut.
 - The --location-map JSON must follow this schema:
     {"<label>": [<latitude>, <longitude>], ...}
   Example (Songdo intersections used in the paper):
@@ -161,6 +185,7 @@ import numpy as np
 import pandas as pd
 from tqdm import tqdm
 
+from geotrax.utils import flight_log as fl
 from geotrax.utils.constants import VIDEO_FORMATS
 from geotrax.utils.file_utils import get_keyframe_times
 from geotrax.utils.logging_utils import setup_logger
@@ -230,12 +255,84 @@ def load_location_map(path: Path, logger: logging.Logger) -> dict[str, tuple[flo
         sys.exit(1)
 
 
+# color_md values of entries whose position is not the drone's own for that frame
+_NOT_OWN_POSITION = {'dummy', fl.UNLOGGED, fl.COPIED}
+
+
+def read_merged_log(
+    filepaths: dict[str, Path], jump_ms: float, logger: logging.Logger
+) -> tuple[list[fl.SrtEntry] | None, list[fl.ClockJump]]:
+    """Read the merged flight log, check it against the merged video, and find the flight's clock jumps.
+
+    Entry n of the log is taken as frame n of the merged video. A log written by
+    merge_videos_and_logs.py from geo-trax 1.7.0 on holds exactly one entry per frame; an older one
+    holds one entry fewer per clip, so the entries of each clip after the first are early by as many
+    frames as clips precede it, which is reported (the clips' frame counts are needed to correct it,
+    so the fix is to merge the logs again).
+    """
+    if filepaths['merged_srt'] is None:
+        return None, []
+    try:
+        entries, incomplete = fl.read_srt(filepaths['merged_srt'])
+    except OSError as e:
+        logger.error(f"Problem reading '{filepaths['merged_srt']}': {e}")
+        return None, []
+    if incomplete:
+        noun = 'entry' if incomplete == 1 else 'entries'
+        logger.warning(f"'{filepaths['merged_srt'].name}': {incomplete} incomplete {noun} left out.")
+    try:
+        frames, fps = fl.probe_video(filepaths['merged_video'])
+    except (subprocess.CalledProcessError, OSError, ValueError) as e:
+        logger.warning(f"Cannot count the frames of '{filepaths['merged_video'].name}' ({e}); the log is not checked.")
+        return entries, []
+    if len(entries) != frames:
+        if len(entries) < frames and not any(entry.kind == 'unlogged' for entry in entries):
+            logger.warning(
+                f"'{filepaths['merged_srt'].name}' has {frames - len(entries)} entries fewer than the merged video has "
+                "frames and no placeholder entries: it was merged before geo-trax 1.7.0, which left out each clip's "
+                "unlogged last frame, so the times, positions and camera settings of the k-th clip of the flight "
+                "(k = 0, 1, ...) belong to the frame k later. Merge the logs again with "
+                "tools/merge_videos_and_logs.py --overwrite to align them."
+            )
+        else:
+            logger.warning(f"'{filepaths['merged_srt'].name}' has {len(entries)} entries but the merged video has "
+                           f"{frames} frames; entry n is still taken as frame n.")
+    jumps = fl.clock_jumps(entries, fps, jump_ms)
+    for jump in jumps:
+        logger.info(f"Clock jump of {jump.size_ms / 1000:+.3f} s at merged frame {jump.frame}.")
+    return entries, jumps
+
+
+def report_jumps(label: str, cut_start: int, cut_end: int, jumps: list[fl.ClockJump], logger: logging.Logger) -> None:
+    """Say which clock jumps of the flight come before a cut and which fall inside it.
+
+    The times of a cut are on the drone's clock as it ran during the cut, i.e. after every earlier
+    jump of the flight; a jump inside the cut changes the time base midway. A jump's frame is the
+    first frame on the new clock, so a jump at the cut's first frame happened before the cut, and one
+    at cut_end (the first frame after the cut) is not part of it. Whether and how to correct either is
+    left to the user (see the module docstring).
+    """
+    def listed(selection: list[fl.ClockJump]) -> str:
+        return ', '.join(f'{j.size_ms / 1000:+.3f} s at merged frame {j.frame}' for j in selection)
+
+    before = [j for j in jumps if j.frame <= cut_start]
+    inside = [j for j in jumps if cut_start < j.frame < cut_end]
+    if before:
+        total_s = sum(j.size_ms for j in before) / 1000
+        logger.warning(f"Cut '{label}' follows {len(before)} clock jump(s) of the flight ({listed(before)}; "
+                       f"{total_s:+.3f} s in all): its times are on the clock after them.")
+    if inside:
+        logger.warning(f"Cut '{label}' has {len(inside)} clock jump(s) inside it ({listed(inside)}): its times change "
+                       "time base there.")
+
+
 def process_session(
     filepaths: dict[str, Path],
     location_map: dict[str, tuple[float, float]],
     debug: bool,
     dry_run: bool,
     logger: logging.Logger,
+    jump_ms: float = fl.DEFAULT_JUMP_MS,
 ) -> None:
     intersections: dict[str, int] = {}
 
@@ -250,10 +347,11 @@ def process_session(
         return
 
     all_cuts_adjusted = get_and_save_adjusted_cuts(all_cuts, filepaths, logger, debug, dry_run)
+    entries, jumps = read_merged_log(filepaths, jump_ms, logger)
 
     for cut_num in all_cuts_adjusted:
         cut_video_path = cut_and_save_srt(
-            filepaths, all_cuts_adjusted[cut_num], location_map, intersections, dry_run, logger
+            filepaths, all_cuts_adjusted[cut_num], location_map, intersections, dry_run, logger, entries, jumps
         )
         cut_and_save_video(filepaths, all_cuts_adjusted[cut_num], cut_video_path, debug, dry_run, logger)
 
@@ -265,19 +363,13 @@ def cut_and_save_srt(
     intersections: dict[str, int],
     dry_run: bool,
     logger: logging.Logger,
+    entries: list[fl.SrtEntry] | None = None,
+    jumps: list[fl.ClockJump] | None = None,
 ) -> Path:
     cut_start, cut_end, _ = cut
     session_dir = filepaths['merged_video'].parent
 
-    if filepaths['merged_srt'] is None:
-        label = determine_intersection(0.0, 0.0, location_map, logger)
-        return get_cut_filepath(session_dir, label, intersections, '.mp4')
-
-    try:
-        with open(filepaths['merged_srt']) as f:
-            merged_srt = [line.rstrip() for line in f if line.strip()]
-    except Exception as e:
-        logger.error(f"Problem reading '{filepaths['merged_srt']}': {e}")
+    if entries is None:
         label = determine_intersection(0.0, 0.0, location_map, logger)
         return get_cut_filepath(session_dir, label, intersections, '.mp4')
 
@@ -286,18 +378,8 @@ def cut_and_save_srt(
         'ev': [], 'ct': [], 'color_md': [], 'focal_len': [],
         'latitude': [], 'longitude': [], 'rel_alt': [], 'abs_alt': [],
     }
-    frame_num_local = -1
-
-    for line_num, line in enumerate(merged_srt):
-        try:
-            frame_num_global = int(line)
-        except ValueError:
-            continue
-        if not (cut_start <= frame_num_global < cut_end):
-            continue
-
-        frame_num_local += 1
-        attr = parse_srt(merged_srt[line_num + 3], merged_srt[line_num + 4])
+    for frame_num_local, entry in enumerate(entries[max(cut_start - 1, 0):max(cut_end - 1, 0)]):
+        attr = parse_srt(entry.timestamp_text, entry.fields_line)
 
         cut_flight_log['frame'].append(frame_num_local)
         cut_flight_log['timestamp'].append(attr['time'])
@@ -313,14 +395,16 @@ def cut_and_save_srt(
         cut_flight_log['rel_alt'].append(attr['rel_alt'])
         cut_flight_log['abs_alt'].append(attr['abs_alt'])
 
-    hover_lats = [x for x, m in zip(cut_flight_log['latitude'], cut_flight_log['color_md']) if m != 'dummy']
-    hover_lons = [x for x, m in zip(cut_flight_log['longitude'], cut_flight_log['color_md']) if m != 'dummy']
+    own = [m not in _NOT_OWN_POSITION for m in cut_flight_log['color_md']]
+    hover_lats = [x for x, keep in zip(cut_flight_log['latitude'], own, strict=True) if keep]
+    hover_lons = [x for x, keep in zip(cut_flight_log['longitude'], own, strict=True) if keep]
     avg_lat = sum(hover_lats) / len(hover_lats) if hover_lats else 0.0
     avg_lon = sum(hover_lons) / len(hover_lons) if hover_lons else 0.0
 
     label = determine_intersection(avg_lat, avg_lon, location_map, logger)
     video_path = get_cut_filepath(session_dir, label, intersections, '.mp4')
     csv_path = video_path.with_suffix('.csv')
+    report_jumps(video_path.stem, cut_start, cut_end, jumps or [], logger)
 
     if dry_run:
         logger.info(f"[DRY RUN] Would save cut flight log to '{csv_path}'.")
@@ -686,6 +770,9 @@ def parse_cli_args() -> argparse.Namespace:
                         help="Delete all merged source files (video + SRT flight log) after all cuts are complete; prompts for confirmation before deleting (default: off).")
     parser.add_argument('--dry-run', '-dr', action='store_true',
                         help="Simulate the full pipeline without writing any files or running ffmpeg; logs all actions that would be taken (default: off).")
+    parser.add_argument('--jump-ms', '-jm', type=float, default=fl.DEFAULT_JUMP_MS,
+                        help='Report a step of the drone clock between two consecutive logged frames below 0 or '
+                             f'above this many milliseconds as a clock jump (default: {fl.DEFAULT_JUMP_MS:g}).')
     parser.add_argument('--debug', '-d', action='store_true',
                         help="Enable verbose ffmpeg output and OpenCV frame-level verification (default: off).")
     parser.add_argument('--log-path', '-lp', type=Path, default=None,
@@ -714,7 +801,7 @@ def main() -> None:
         if filepaths is None:
             continue
         logger.info(f"Processing '{video_path}'.")
-        process_session(filepaths, location_map, args.debug, args.dry_run, logger)
+        process_session(filepaths, location_map, args.debug, args.dry_run, logger, args.jump_ms)
 
     if args.cleanup:
         _cleanup_merged_files(merged_videos, args.dry_run, logger)

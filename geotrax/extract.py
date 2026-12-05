@@ -48,10 +48,12 @@ Processing Options:
     --interpolate / --no-interpolate : Fill per-track frame gaps with linear interpolation; adds a 15th
                               is_interpolated column to the .txt output (0 = real detection, 1 = synthetic).
                               Defaults to cfg -> extraction -> interpolate (default: false).
-    --sahi / --no-sahi        : Detect via SAHI sliced inference (improves small-object recall; requires
-                              python -m pip install 'geo-trax[sahi]'; roughly 10x the per-frame detection cost
-                              on 4K with the default slices). Slicing parameters live in cfg -> extraction -> sahi.
-                              Defaults to cfg -> extraction -> sahi -> enable.
+    --tile [<int> [<int>]] / --no-tile : Detect on overlapping windows of the frame (Ultralytics native
+                              tiling), for vehicles smaller than the model was trained on: '--tile H W' sets the
+                              window size in source pixels (default model: about 210 m of ground wide, e.g.
+                              --tile 1080 1920 for 4K from about 300 m), '--tile S' a square window, and a bare
+                              '--tile' uses cfg -> ultralytics -> imgsz. Windows overlap by
+                              cfg -> ultralytics -> tile_overlap. Defaults to cfg -> ultralytics -> tile.
     --stab-gpu / --no-stab-gpu, -sg : CUDA-accelerate stabilization image matching (requires a CUDA-enabled
                               OpenCV build; no CPU fallback). Defaults to cfg -> stabilo -> gpu.
     --stab-gpu-device-id, -sgid <int> : CUDA device index used when stabilization GPU is enabled.
@@ -94,10 +96,12 @@ Notes:
     (set it for one run with --set 'class_conf={1: 0.15, 2: 0.4}'); classes it does not list keep
     cfg -> ultralytics -> conf. The detector runs at the lowest threshold and every detection is held
     to its own class threshold before tracking, so rejected boxes never reach the tracker.
-  - SAHI mode honors cfg -> ultralytics conf, device, imgsz (applied per slice), and classes, plus
-    cfg -> extraction -> class_conf; iou, max_det, augment, half, vid_stride, and agnostic_nms are
-    not used (detection merging is controlled by cfg -> extraction -> sahi instead). SAHI mode supports YOLO models only (no RTDETR) and cannot be
-    combined with the tracktrack tracker or with ReID model 'auto' (both need a live Ultralytics predictor).
+  - Tiled detection (--tile, cfg -> ultralytics -> tile) runs in the Ultralytics predictor: each frame is
+    cut into overlapping windows, every window is inferred at cfg -> ultralytics -> imgsz, cfg -> ultralytics
+    -> batch windows at a time, and the detections are merged by NMS (cfg -> ultralytics -> iou, agnostic_nms,
+    max_det) before the per-class thresholds and the tracker see them, so every tracker and model works with
+    it. It replaced SAHI sliced inference in v1.7.0; the old cfg -> extraction -> sahi block and --sahi flag
+    are still read, with a deprecation warning, and mapped onto tile and tile_overlap.
   - Output filename postfixes (e.g. _vid_transf suffix) are set in cfg -> output; use
     --output-folder / cfg -> output -> folder to redirect where outputs are written.
   - A '<stem>.yaml' run-metadata file is written into the output folder next to the results,
@@ -123,14 +127,12 @@ from stabilo import Stabilizer
 from tqdm import tqdm
 from ultralytics import RTDETR, YOLO
 from ultralytics.engine.results import Boxes
-from ultralytics.trackers.track import TRACKER_MAP
-from ultralytics.utils import IterableSimpleNamespace
 from ultralytics.utils.checks import check_yolo
 from ultralytics.utils.files import increment_path
 
 from geotrax import __version__
 from geotrax.utils.cli_utils import add_cfg_arg, add_common_args, finalize_cli_args
-from geotrax.utils.config_utils import load_config_all, merge_bundled_defaults
+from geotrax.utils.config_utils import load_config_all
 from geotrax.utils.constants import DEFAULT_TRACK_BUFFER
 from geotrax.utils.file_utils import (
     atomic_output,
@@ -146,7 +148,7 @@ from geotrax.utils.registration import DETECTOR_CHOICES, DEVICE_CHOICES
 _INFERENCE_KEYS = {
     'conf', 'iou', 'imgsz', 'max_det', 'classes',
     'augment', 'agnostic_nms', 'half', 'device', 'vid_stride',
-    'mode', 'task', 'stream_buffer',
+    'mode', 'task', 'stream_buffer', 'tile', 'tile_overlap',
 }
 
 TRACK_FALLBACK_CONF = 0.1
@@ -185,52 +187,47 @@ def detect_track_stabilize(args: argparse.Namespace, logger: logging.Logger) -> 
     config = load_config_all(args, logger)
     out_cfg = config['main'].get('output', {})
     class_conf = resolve_class_conf(config['ultralytics'], config['main']['extraction'], logger)
-    if args.sahi:
-        validate_sahi_tracker(config['main'])
-        model = load_sahi_detector(config['ultralytics'], logger, conf=class_conf.predict_conf)
-    else:
-        model = load_detector(config['ultralytics'], logger)
+    resolve_detection_device(config['ultralytics'], logger)
+    model = load_detector(config['ultralytics'], logger)
     tracks, transforms = track_with_model(model, config, logger, class_conf)
     tracks = postprocess_tracks(tracks, config, logger)
     save_results(tracks, transforms, config, logger, out_cfg)
 
 
 def track_with_model(
-    model: Any, config: dict, logger: logging.Logger, class_conf: 'ClassConf | None' = None
+    model: YOLO | RTDETR, config: dict, logger: logging.Logger, class_conf: 'ClassConf | None' = None
 ) -> tuple[np.ndarray, np.ndarray]:
     """
     Track vehicles in the video using the provided model.
 
-    The model is either an Ultralytics YOLO/RTDETR model or, in SAHI mode, a SAHI AutoDetectionModel
-    whose detections are fed to a manually created tracker.
+    Tiled detection (``ultralytics -> tile``) needs nothing here: the Ultralytics predictor merges
+    the windows of a frame before the callbacks below and the tracker run.
 
     With per-class confidence thresholds (``class_conf.thresholds`` set), the detector runs at the
     lowered ``class_conf.predict_conf`` and each detection is then held to its own class threshold
     before it reaches the tracker: through an ``on_predict_postprocess_end`` callback registered here,
-    ahead of the tracker callback Ultralytics adds on the first ``track()`` call, or directly in
-    :func:`detect_frame_sahi`. The run-metadata ``detection`` block keeps the configured ``conf``,
-    since the lowered value is an implementation detail of the per-class filter.
+    ahead of the tracker callback Ultralytics adds on the first ``track()`` call. The run-metadata
+    ``detection`` block keeps the configured ``conf``, since the lowered value is an implementation
+    detail of the per-class filter.
     """
     reader, pbar = initialize_streams(config['main'], config['ultralytics']['imgsz'], logger)
     stabilizer = Stabilizer(**config['stabilo'])
     per_class = class_conf if class_conf is not None and class_conf.thresholds else None
 
-    sahi_cfg = merge_bundled_defaults(config['main']['extraction'].get('sahi'), 'extraction.sahi')
-    if sahi_cfg.get('enable', False):
-        tracker = create_manual_tracker(config['main'])
+    track_cfg = config['ultralytics']
+    if per_class is not None:
+        track_cfg = {**track_cfg, 'conf': per_class.predict_conf}
+        model.add_callback('on_predict_postprocess_end', make_class_conf_callback(per_class))
+    tile = track_cfg.get('tile')
+    if tile:
+        window = track_cfg.get('imgsz') if tile is True else tile
+        logger.info(
+            f"Tiled detection: {window} px windows, overlap {track_cfg.get('tile_overlap')}, "
+            f"{track_cfg.get('batch')} windows per inference batch."
+        )
 
-        def detect_frame(frame: np.ndarray) -> tuple[Boxes, dict]:
-            return detect_frame_sahi(
-                model, tracker, frame, sahi_cfg, config['ultralytics'].get('classes'), class_conf=per_class
-            )
-    else:
-        track_cfg = config['ultralytics']
-        if per_class is not None:
-            track_cfg = {**track_cfg, 'conf': per_class.predict_conf}
-            model.add_callback('on_predict_postprocess_end', make_class_conf_callback(per_class))
-
-        def detect_frame(frame: np.ndarray) -> tuple[Boxes, dict]:
-            return detect_frame_ultralytics(model, frame, track_cfg)
+    def detect_frame(frame: np.ndarray) -> tuple[Boxes, dict]:
+        return detect_frame_ultralytics(model, frame, track_cfg)
 
     frame_num, yolo_time, stab_time = 0, [], []
     frame_arr, track_id, bbox, bbox_stab, class_id, conf, transforms = [], [], [], [], [], [], []
@@ -305,6 +302,27 @@ def track_with_model(
     return tracks, transforms
 
 
+def resolve_detection_device(ultra_cfg: dict, logger: logging.Logger) -> None:
+    """Fill an empty cfg -> ultralytics -> device with Apple's GPU when it is the only accelerator.
+
+    Ultralytics reads an empty device as "CUDA when available, else CPU" and never picks Apple's
+    GPU ('mps') by itself, so on a Mac detection ran on the CPU unless the device was set; tiled
+    detection, with its nine or more windows per frame, then takes seconds per 4K frame. An empty
+    device (null or '') becomes 'mps' when CUDA is unavailable and MPS is; any other value, 'cpu'
+    included, is left as given. The resolved device is written into *ultra_cfg*, so the run
+    metadata records the device the detector ran on.
+    """
+    if ultra_cfg.get('device') not in (None, ''):
+        return
+    if torch.cuda.is_available() or not torch.backends.mps.is_available():
+        return
+    ultra_cfg['device'] = 'mps'
+    logger.info(
+        "No detection device set (cfg -> ultralytics -> device); detecting on Apple's GPU ('mps'). "
+        "Set it to 'cpu' to detect on the CPU."
+    )
+
+
 def load_detector(config: dict, logger: logging.Logger) -> YOLO | RTDETR:
     """
     Load the detection model based on configuration.
@@ -325,68 +343,6 @@ def load_detector(config: dict, logger: logging.Logger) -> YOLO | RTDETR:
 
     check_yolo(device=config['device'])
     return model
-
-
-def load_sahi_detector(config: dict, logger: logging.Logger, conf: float | None = None) -> Any:
-    """
-    Load the detection model wrapped in a SAHI AutoDetectionModel for sliced inference.
-
-    ``conf`` overrides ``config['conf']`` as SAHI's confidence threshold; it carries the lowered
-    threshold of :func:`resolve_class_conf` when per-class thresholds are configured.
-    """
-    try:
-        from sahi import AutoDetectionModel
-    except ImportError:
-        logger.critical(
-            "SAHI mode is enabled but the 'sahi' package is not installed. Install the optional extra:\n"
-            "  python -m pip install 'geo-trax[sahi]'   # if geo-trax was installed from PyPI\n"
-            "  python -m pip install -e '.[sahi]'       # if working from a source checkout\n"
-            "Alternatively, disable SAHI with --no-sahi or cfg -> extraction -> sahi -> enable: false."
-        )
-        sys.exit(1)
-
-    device = config['device']
-    if isinstance(device, (list, tuple)):
-        raise ValueError(
-            "Multi-GPU is not supported in SAHI mode; set cfg -> ultralytics -> device to a single device."
-        )
-    if isinstance(device, int):
-        device = f'cuda:{device}'
-
-    try:
-        model = AutoDetectionModel.from_pretrained(
-            model_type='ultralytics',
-            model_path=config['model'],
-            confidence_threshold=config['conf'] if conf is None else conf,
-            device=device,
-            image_size=config['imgsz'],
-        )
-    except Exception as e:
-        logger.error(f"Error loading the detection model for SAHI: {e}")
-        sys.exit(1)
-    else:
-        logger.info(f"Detection model '{config['model']}' loaded successfully (SAHI sliced inference mode).")
-
-    check_yolo(device=config['device'])
-    return model
-
-
-def validate_sahi_tracker(main_cfg: dict) -> None:
-    """
-    Check that the active tracker can be fed detections manually (required in SAHI mode).
-    """
-    tracker_params = main_cfg.get('tracker_params', {})
-    if main_cfg['tracker_active'] == 'tracktrack':
-        raise ValueError(
-            "SAHI mode cannot use the 'tracktrack' tracker (it requires a live Ultralytics predictor); "
-            "set cfg -> tracker -> active to botsort, bytetrack, ocsort, deepocsort, or fasttrack."
-        )
-    if tracker_params.get('with_reid') and tracker_params.get('model') == 'auto':
-        raise ValueError(
-            "SAHI mode cannot use ReID model 'auto' (it derives appearance features from the detector's "
-            "forward pass, unavailable with sliced inference); set a concrete ReID model or "
-            "with_reid: false in cfg -> tracker."
-        )
 
 
 class ClassConf(NamedTuple):
@@ -467,14 +423,19 @@ def make_class_conf_callback(class_conf: ClassConf) -> Callable[[Any], None]:
     does not carry ``feats`` (the ReID embeddings of tracker ``model: auto``), so they are sliced
     alongside the boxes; otherwise the tracker would receive the kept boxes without their features.
 
-    The ``tracktrack`` tracker also re-runs NMS on the raw predictions (through the predictor's
-    ``_orig_postprocess``, captured by its ``on_predict_start`` hook) to recover detections the tight
-    NMS suppressed, at the lowered detector threshold. That loose pass is wrapped with the same filter,
-    since a box below its class threshold would otherwise be fed back to the tracker as a recovered
-    detection.
+    The ``tracktrack`` tracker also recovers detections that the tight NMS suppressed: its
+    postprocess hook runs a second, loose NMS at the lowered detector threshold and attaches the
+    result to each tight ``Results`` as ``_loose`` (merged across windows, like the tight boxes, when
+    tiling is on), which the tracker reads after this callback. The loose boxes are filtered with the
+    same thresholds, since a box below its class threshold would otherwise be fed back to the tracker
+    as a recovered detection, and ``_loose`` is carried over to the filtered ``Results``, which
+    indexing would drop, silently disabling the recovery.
     """
 
     def filter_result(result: Any) -> Any:
+        loose = getattr(result, '_loose', None)
+        if loose is not None:
+            result._loose = (filter_result(loose[0]), *loose[1:])
         boxes = result.boxes
         if boxes is None or len(boxes) == 0:
             return result
@@ -487,51 +448,14 @@ def make_class_conf_callback(class_conf: ClassConf) -> Callable[[Any], None]:
         feats = getattr(result, 'feats', None)
         if feats is not None:
             filtered.feats = feats[idx]
+        if loose is not None:
+            filtered._loose = result._loose
         return filtered
 
     def filter_results(predictor: Any) -> None:
         predictor.results[:] = [filter_result(result) for result in predictor.results]
-        loose_postprocess = getattr(predictor, '_orig_postprocess', None)
-        if loose_postprocess is not None and not getattr(loose_postprocess, '_class_conf_filtered', False):
-
-            def filtered_postprocess(*args: Any, **kwargs: Any) -> list:
-                return [filter_result(result) for result in loose_postprocess(*args, **kwargs)]
-
-            filtered_postprocess._class_conf_filtered = True
-            predictor._orig_postprocess = filtered_postprocess
 
     return filter_results
-
-
-def create_manual_tracker(main_cfg: dict) -> Any:
-    """
-    Instantiate the active tracker directly; SAHI mode feeds it detections manually.
-    """
-    return TRACKER_MAP[main_cfg['tracker_active']](args=IterableSimpleNamespace(**main_cfg['tracker_params']))
-
-
-def sahi_predictions_to_boxes(
-    object_predictions: list,
-    orig_shape: tuple[int, int],
-    classes: list | None,
-    class_conf: ClassConf | None = None,
-) -> Boxes:
-    """
-    Convert SAHI object predictions to an Ultralytics Boxes object, applying the class-ID filter
-    (cfg -> ultralytics -> classes), which SAHI itself does not support, and the per-class
-    confidence thresholds of ``class_conf`` (cfg -> extraction -> class_conf) when given.
-    """
-    rows = []
-    for pred in object_predictions:
-        cls = int(pred.category.id)
-        if classes is not None and cls not in classes:
-            continue
-        x1, y1, x2, y2 = pred.bbox.to_xyxy()
-        rows.append([x1, y1, x2, y2, pred.score.value, cls])
-    data = torch.tensor(rows, dtype=torch.float32) if rows else torch.zeros((0, 6), dtype=torch.float32)
-    if class_conf is not None and class_conf.thresholds and len(data):
-        data = data[torch.from_numpy(class_conf_mask(data[:, 5].numpy(), data[:, 4].numpy(), class_conf))]
-    return Boxes(data, orig_shape)
 
 
 def detect_frame_ultralytics(model: YOLO | RTDETR, frame: np.ndarray, config: dict) -> tuple[Boxes, dict]:
@@ -540,54 +464,6 @@ def detect_frame_ultralytics(model: YOLO | RTDETR, frame: np.ndarray, config: di
     """
     results = model.track(frame, **config, persist=True)
     return results[0].boxes, results[0].speed
-
-
-def detect_frame_sahi(
-    model: Any,
-    tracker: Any,
-    frame: np.ndarray,
-    sahi_cfg: dict,
-    classes: list | None,
-    class_conf: ClassConf | None = None,
-) -> tuple[Boxes, dict]:
-    """
-    Detect objects in a single frame via SAHI sliced inference and update the tracker manually.
-
-    Per-class confidence thresholds (``class_conf``) are applied before the tracker update.
-
-    Mirrors ultralytics.trackers.track.on_predict_postprocess_end: when the tracker returns no tracks,
-    the raw detections are kept (their IDs stay None, written as -1 downstream).
-    """
-    from sahi.predict import get_sliced_prediction
-
-    start_time = time.time()
-    result = get_sliced_prediction(
-        cv2.cvtColor(frame, cv2.COLOR_BGR2RGB),  # SAHI expects RGB input
-        model,
-        slice_height=sahi_cfg['slice_height'],
-        slice_width=sahi_cfg['slice_width'],
-        overlap_height_ratio=sahi_cfg['overlap_height_ratio'],
-        overlap_width_ratio=sahi_cfg['overlap_width_ratio'],
-        perform_standard_pred=sahi_cfg['perform_standard_pred'],
-        postprocess_type=sahi_cfg['postprocess_type'],
-        postprocess_match_metric=sahi_cfg['postprocess_match_metric'],
-        postprocess_match_threshold=sahi_cfg['postprocess_match_threshold'],
-        postprocess_class_agnostic=sahi_cfg['class_agnostic'],
-        verbose=0,
-    )
-    boxes = sahi_predictions_to_boxes(result.object_prediction_list, frame.shape[:2], classes, class_conf)
-    tracks = tracker.update(boxes.cpu().numpy(), frame)
-    if len(tracks):
-        boxes = Boxes(torch.as_tensor(tracks[:, :-1]), frame.shape[:2])  # drop the detection-index column
-
-    total_time = 1000 * (time.time() - start_time)
-    durations = getattr(result, 'durations_in_seconds', None) or {}
-    speed = {
-        'preprocess': 1000 * durations.get('slice', 0.0),
-        'inference': 1000 * durations.get('prediction', 0.0),
-    }
-    speed['postprocess'] = max(0.0, total_time - speed['preprocess'] - speed['inference'])  # merge + tracking
-    return boxes, speed
 
 
 def initialize_streams(config: dict, imgsz: int, logger: logging.Logger) -> tuple[cv2.VideoCapture, tqdm]:
@@ -961,6 +837,33 @@ def _build_run_metadata(config: dict, save_dir: Path, tracks: np.ndarray) -> dic
     }
 
 
+class TileAction(argparse.Action):
+    """Parse ``--tile [H [W]]`` and ``--no-tile`` into a value Ultralytics' ``tile`` accepts.
+
+    A bare ``--tile`` gives ``True`` (windows of ``imgsz``), one size a square window, two sizes an
+    ``[h, w]`` window, and ``--no-tile`` gives ``False``. Sizes must be positive, and at most two are
+    accepted, so a typo fails at parse time rather than inside the first ``track()`` call.
+
+    The values arrive as strings: ``--tile`` takes every value that follows it, so in
+    ``geotrax extract --tile video.mp4`` it receives the video path, and the error then says to give
+    the path first instead of argparse's bare "invalid int value".
+    """
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if option_string == '--no-tile':
+            setattr(namespace, self.dest, False)
+            return
+        stray = [v for v in values if not v.lstrip('+-').isdigit()]
+        if stray:
+            parser.error(f"argument --tile: '{stray[0]}' is not a window size. --tile takes every value after it, "
+                         "so put the input path before it (e.g. geotrax extract video.mp4 --tile 1080 1920).")
+        values = [int(v) for v in values]
+        if len(values) > 2 or any(v <= 0 for v in values):
+            parser.error(f"argument --tile: expected at most two positive window sizes (H W, or one square size), "
+                         f"got {' '.join(map(str, values))}")
+        setattr(namespace, self.dest, True if not values else values[0] if len(values) == 1 else list(values))
+
+
 def add_processing_args(group) -> dict:
     """
     Register the shared detection/frame-range CLI flags on the given argparse group.
@@ -985,8 +888,16 @@ def add_processing_args(group) -> dict:
                 help='Stop processing after this frame.')
     add_cfg_arg(group, '--interpolate', action=argparse.BooleanOptionalAction, cfg='extraction.interpolate', paths=paths,
                 help='Fill per-track frame gaps with linear interpolation; adds is_interpolated column to output.')
-    add_cfg_arg(group, '--sahi', action=argparse.BooleanOptionalAction, cfg='extraction.sahi.enable', paths=paths,
-                help="Detect via SAHI sliced inference for improved small-object recall (requires: python -m pip install 'geo-trax[sahi]'). Slicing parameters live in cfg -> extraction -> sahi.")
+    add_cfg_arg(group, '--tile', action=TileAction, nargs='*', metavar='SIZE', cfg='ultralytics.tile',
+                paths=paths,
+                help="Detect on overlapping windows of each frame (Ultralytics native tiling), for vehicles smaller "
+                     "than the model was trained on: '--tile H W' sets the window in source pixels (default model: "
+                     "about 210 m of ground wide, e.g. --tile 1080 1920 for 4K from about 300 m), '--tile S' a square "
+                     "window, a bare '--tile' uses cfg -> ultralytics -> imgsz. Windows overlap by "
+                     "cfg -> ultralytics -> tile_overlap.")
+    group.add_argument('--no-tile', dest='tile', action=TileAction, nargs=0, default=None,
+                       help='Detect on the whole frame (disable tiling).')
+    group.add_argument('--sahi', action=argparse.BooleanOptionalAction, default=None, help=argparse.SUPPRESS)
     add_cfg_arg(group, '--stab-gpu', '-sg', action=argparse.BooleanOptionalAction, cfg='stabilo.gpu', paths=paths,
                 help='CUDA-accelerate stabilization (requires a CUDA-enabled OpenCV build; no CPU fallback).')
     add_cfg_arg(group, '--stab-gpu-device-id', '-sgid', type=int, cfg='stabilo.gpu_device_id', paths=paths,

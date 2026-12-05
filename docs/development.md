@@ -50,7 +50,6 @@ The optional dependency groups combine freely, e.g. `python -m pip install -e '.
 | `dev` | pytest, ruff, and the Ultralytics development tools | running the tests and the linter |
 | `docs` | MkDocs, Material for MkDocs, mkdocstrings, mkdocs-gen-files | building this site; needs a source checkout |
 | `export` | the Ultralytics ONNX export backend | `train/export.sh` |
-| `sahi` | SAHI | `--sahi` sliced inference |
 
 The default detector downloads from [Hugging Face](https://huggingface.co/rfonod/geo-trax) on first use, into `~/.cache/huggingface/hub` unless `HF_HOME` or `HF_HUB_CACHE` says otherwise. CUDA-accelerated image matching needs a source-built OpenCV that the regular install would overwrite; see [GPU acceleration](guides/gpu.md) before installing into such an environment.
 
