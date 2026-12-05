@@ -211,6 +211,32 @@ georef:
     dedode_detector_weights: L-C4-v2      # DeDoDe detector weights; [L-upright, L-C4, L-SO2, L-C4-v2]
     dedode_descriptor_weights: B-upright  # DeDoDe descriptor weights; [B-upright, G-upright, B-C4, B-SO2, G-C4, G-SO2]
 
+  # Refinement of each registration over the whole frame (v1.8.0). MAGSAC++ keeps the largest consensus
+  # it finds, which can cover only part of the frame; guided matching then finds the correct matches
+  # elsewhere, and the homography is refitted over all of them. With enabled: false, georeferencing
+  # is exactly as before v1.8.0. See https://rfonod.github.io/geo-trax/guides/georeference/#registration-accuracy
+  refinement:
+    enabled: true              # Refit each registration (reference -> master, master -> orthophoto, or reference -> orthophoto) over guided matches; [true, false] — CLI: --geo-refine / --no-geo-refine
+    search_radii_pct: [1.2, 0.5, 0.25]  # Guided-matching search radii, one refit per radius [% of the source frame's width, so any resolution]; 46, 19 and 10 px on a 3840-px (4K) frame; never below threshold_px; list of (0, inf)
+    guided_ratio: 0.8          # Lowe ratio-test threshold among the keypoints within the search radius; (0.0, 1.0]
+    threshold_px: null         # Inlier threshold of the refit [destination px]; null = matching -> ransac_epipolar_threshold; (0, inf) or null
+
+  # Radial lens distortion of the source camera, q_u = q (1 + k1 r^2 + k2 r^4), estimated with each
+  # refined registration (the orthophoto, and the master frame once corrected, count as distortion-free)
+  distortion:
+    mode: auto                 # ['none' (plain homography), 'estimate' (always fit k1, k2), 'auto' (keep them only where they help)] — CLI: --geo-distortion
+    min_improvement: 0.03      # auto: keep the radial term only if it lowers the truncated residual score by at least this share; [0.0, 1.0)
+    min_hull_share: 0.4        # auto: keep it only if its inliers span at least this share of the frame (convex hull), since distortion is pinned down at the edges; [0.0, 1.0]
+
+  # Coverage check of each registration: where its inliers lie, and how far the tracks are from them
+  coverage:
+    grid: 6                    # Grid cells along the frame's longer side for the cell share; [1, inf)
+    min_points_per_cell: 3     # Inliers a grid cell needs to count as covered; [1, inf)
+    warn_hull_share: 0.5       # Warn when the inliers span less than this share of the frame (convex hull); [0.0, 1.0]
+    warn_cell_share: 0.5       # Warn when fewer than this share of grid cells hold enough inliers; [0.0, 1.0]
+    max_distance_m: 25.0       # Track points farther than this from the nearest inlier of a registration count as extrapolated [m]; (0, inf)
+    warn_far_share: 0.1        # Warn when more than this share of track points is extrapolated; [0.0, 1.0]
+
   # Trajectory kinematics filtering and output quality thresholds
   filtering:
     filter_type: gaussian   # Smoothing filter applied to speed before differentiation; choices: [gaussian, savgol]

@@ -121,7 +121,7 @@ Run `geotrax -h` or `geotrax batch -h` for all options. The scale-up commands ab
 - **Detection**: YOLOv8s on aerial BEV imagery; detects car (incl. vans), bus, truck, and motorcycle; optional per-class confidence thresholds (`extraction.class_conf`) and tiled inference on overlapping windows for footage from higher altitudes (`--tile`).
 - **Tracking**: six multi-object trackers (BoT-SORT default; see [Tracking](#tracking)); optional per-track frame-gap interpolation.
 - **Stabilization**: homography-based trajectory correction via [Stabilo](https://github.com/rfonod/stabilo) ⚖️, tuned with [Stabilo-Optimize](https://github.com/rfonod/stabilo-optimize) 🎛️; optional CUDA acceleration (`--stab-gpu`).
-- **Georeferencing**: frame-to-orthophoto registration; outputs lat/lon, local CRS, speed, acceleration, and lane assignment per vehicle; optional CUDA acceleration (`--geo-gpu`).
+- **Georeferencing**: frame-to-orthophoto registration, refined over the whole frame by guided matching, with optional estimation of the drone camera's lens distortion and a coverage check of every registration; outputs lat/lon, local CRS, speed, acceleration, and lane assignment per vehicle; optional CUDA acceleration (`--geo-gpu`).
 - **Visualization**: track overlays on original, stabilized, or static-reference video, in five rendering modes (incl. oriented bounding boxes).
 - **Analysis**: trajectory maps, kinematic distributions, and class/dimension charts, per-video or aggregated across drones and sessions; GIS export (GeoPackage/GeoJSON) of trajectories for QGIS, ArcGIS, or kepler.gl (`geotrax export`).
 - **Scaling & tooling**: batch-processes directory trees and aggregates multi-drone data; includes standalone utilities for end-to-end data preparation, training, evaluation, and validation.
@@ -247,6 +247,8 @@ geotrax georeference video.mp4 -orf data/orthophotos --geo-detector sift
 ```
 
 Orthophotos are required; lane/road-section segmentations and per-location master frames are optional and improve lane assignment and robustness (see the [georeferencing guide](https://rfonod.github.io/geo-trax/guides/georeference/) and [data/README.md](data/README.md) for how to obtain them). Matching parameters live under `cfg -> georef -> matching`, kinematic filtering under `cfg -> georef -> filtering`.
+
+Since v1.8.0 each registration is refined by guided matching over the whole frame and, where it improves the fit, corrects the drone camera's radial lens distortion; every registration also reports how much of the frame its inliers cover and warns where the map is extrapolated. Positions therefore differ slightly from earlier versions; `--no-geo-refine` restores the earlier method. See [Registration accuracy](https://rfonod.github.io/geo-trax/guides/georeference/#registration-accuracy).
 
 > ⚠️ Outside South Korea, set `georef.transformation.target_crs` to a projected CRS for your area (e.g. its UTM zone). The shipped EPSG:5186 is the Songdo one, and speeds, accelerations and dimensions are measured in it; georeferencing warns, naming the UTM zone, when it distorts distances at your site. [Your own data](https://rfonod.github.io/geo-trax/guides/own-data/) describes this and the file formats for a new location.
 

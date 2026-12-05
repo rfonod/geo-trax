@@ -9,6 +9,9 @@ This script is a crucial component of the Geo-trax pipeline that georeferences v
 using orthophotos. It converts vehicle trajectories from video frame coordinates to geospatial coordinates (WGS84 or local CRS).
 Key features include:
 - Optional master frame approach for robust homography estimation
+- Refinement of every registration by guided matching over the whole frame, with optional estimation of the
+  drone camera's radial lens distortion (cfg -> georef -> refinement / distortion; --geo-refine, --geo-distortion)
+- Coverage check of every registration: where its inliers lie, and how far the tracks are from them
 - Optional CUDA acceleration of the image registration (ORB detector; --geo-gpu)
 - Road section and lane assignment using segmentation data
 - Speed and acceleration estimation
@@ -117,9 +120,11 @@ from pyproj.database import query_utm_crs_info
 from pyproj.exceptions import CRSError
 from scipy.ndimage import gaussian_filter1d
 from scipy.signal import savgol_filter
+from scipy.spatial import cKDTree
 from shapely.geometry import Polygon
 from tqdm import tqdm
 
+from geotrax import __version__
 from geotrax.utils.cli_utils import add_cfg_arg, add_common_args, finalize_cli_args
 from geotrax.utils.config_utils import load_config_all
 from geotrax.utils.file_utils import (
@@ -134,7 +139,15 @@ from geotrax.utils.file_utils import (
     read_recorded_stab_anchor,
 )
 from geotrax.utils.logging_utils import setup_logger
-from geotrax.utils.registration import DETECTOR_CHOICES, DEVICE_CHOICES, estimate_homography
+from geotrax.utils.registration import (
+    DETECTOR_CHOICES,
+    DEVICE_CHOICES,
+    DISTORTION_MODES,
+    PlanarModel,
+    Registration,
+    estimate_registration,
+    inlier_coverage,
+)
 
 # Execution-placement keys of cfg -> georef -> matching, at their shipped values (see compute_matching_hash).
 MATCHING_PLACEMENT_DEFAULTS = {'gpu': False, 'gpu_device_id': 0, 'device': 'auto'}
@@ -144,6 +157,18 @@ CRS_SCALE_TOLERANCE = 0.01
 
 # (crs, location ID) pairs already warned about in this process, so a batch warns once per location.
 _crs_warnings_issued = set()
+
+# File name suffix of the refined master -> orthophoto cache, next to the legacy '<location>.txt'.
+REGISTRATION_CACHE_SUFFIX = '_registration.json'
+
+# Format version of the refined cache; a file with another version is recomputed.
+REGISTRATION_CACHE_VERSION = 1
+
+# Inlier pairs kept in the refined cache for the coverage check of each video.
+MAX_CACHED_INLIERS = 5000
+
+# Coverage warnings already issued in this process, so a batch warns once per registration and location.
+_coverage_warnings_issued = set()
 
 def georeference(args: argparse.Namespace, logger: logging.Logger) -> None:
     """
@@ -160,6 +185,7 @@ def georeference(args: argparse.Namespace, logger: logging.Logger) -> None:
     if no_vehicles_detected(args.source, out_cfg):
         logger.warning(f"No vehicles were detected in '{args.source}', so there is nothing to georeference.")
         return
+    validate_refinement_config(config, logger)
 
     n_steps = 8 if args.no_master else 10
     _bar_w = max(10, shutil.get_terminal_size().columns - 88)
@@ -186,32 +212,38 @@ def georeference(args: argparse.Namespace, logger: logging.Logger) -> None:
     pbar.update()
 
     if args.no_master:
-        pbar.set_postfix_str('computing reference → orthophoto homography')
+        pbar.set_postfix_str('computing reference → orthophoto registration')
         ortho = get_orthophoto(ortho_folder, location_id, logger)
-        homography_reference_to_ortho = get_reference_to_ortho_homography(reference_frame, ortho, config['matching'], logger)
+        registration_reference_to_ortho = compute_registration(reference_frame, ortho, ('reference', 'ortho'), location_id, config, logger)
+        model_reference_to_ortho = registration_reference_to_ortho.model
+        inliers_ortho = {'reference -> ortho': registration_reference_to_ortho.dst_inliers}
         pbar.update()
     else:
         pbar.set_postfix_str('loading master frame')
         master_frame = get_master_frame(ortho_folder, args.master_folder, location_id, logger)
         pbar.update()
 
-        pbar.set_postfix_str('computing reference → master homography')
-        homography_reference_to_master = get_reference_to_master_homography(reference_frame, master_frame, config['matching'], logger)
+        pbar.set_postfix_str('computing master → orthophoto registration')
+        model_master_to_ortho, master_inliers_ortho = get_master_to_ortho_registration(master_frame, ortho_folder, args.master_folder, location_id, args.recompute, config, logger)
         pbar.update()
 
-        pbar.set_postfix_str('computing master → orthophoto homography')
-        homography_master_to_ortho = get_master_to_ortho_homography(master_frame, ortho_folder, args.master_folder, location_id, args.recompute, config['matching'], logger)
-        homography_reference_to_ortho = np.dot(homography_master_to_ortho, homography_reference_to_master)
+        pbar.set_postfix_str('computing reference → master registration')
+        registration_reference_to_master = compute_registration(reference_frame, master_frame, ('reference', 'master'), location_id, config, logger,
+                                                                dst_model=model_master_to_ortho)
+        model_reference_to_ortho = registration_reference_to_master.model.then(model_master_to_ortho.homography)
+        inliers_ortho = {'master -> ortho': master_inliers_ortho,
+                         'reference -> master': model_reference_to_ortho.apply(registration_reference_to_master.src_inliers)}
         pbar.update()
 
     pbar.set_postfix_str('transforming coordinates')
-    x_stab_ortho, y_stab_ortho = apply_homography(x_stab_frame, y_stab_frame, homography_reference_to_ortho)
+    x_stab_ortho, y_stab_ortho = model_reference_to_ortho.apply(np.column_stack((x_stab_frame, y_stab_frame))).T
     latitude, longitude = ortho2geo(x_stab_ortho, y_stab_ortho, ortho_params)
     source_crs = config['transformation']['source_crs']
     target_crs = config['transformation']['target_crs']
     check_crs(latitude, longitude, source_crs, target_crs, location_id, logger)
     x_local, y_local = geo2local(latitude, longitude, source_crs, target_crs)
-    veh_dim_real = convert_dimensions(track_id, veh_dim_px, frame_size, homography_reference_to_ortho, ortho_params, source_crs, target_crs)
+    report_track_coverage(x_local, y_local, inliers_ortho, ortho_params, source_crs, target_crs, location_id, config.get('coverage', {}), logger)
+    veh_dim_real = convert_dimensions(track_id, veh_dim_px, frame_size, model_reference_to_ortho, ortho_params, source_crs, target_crs)
     visibility = calculate_visibility(track_id, bbox_unstab, frame_size, config['filtering']['visibility_margin'])
     pbar.update()
 
@@ -230,7 +262,7 @@ def georeference(args: argparse.Namespace, logger: logging.Logger) -> None:
                                                       latitude, longitude, veh_dim_real, class_id, veh_speed, veh_acceleration,
                                                       road_section, lane_number, visibility, config['filtering']['min_traj_length'],
                                                       is_interpolated, logger=logger)
-    save_homography(args.source, homography_reference_to_ortho, logger, out_cfg)
+    save_homography(args.source, model_reference_to_ortho, logger, out_cfg)
     save_georeferenced_data(args.source, georeferenced_df, logger, out_cfg)
     pbar.update()
 
@@ -607,25 +639,227 @@ def get_master_frame(ortho_folder: Path, master_folder: Path | None, location_id
     return master_frame
 
 
-def get_reference_to_ortho_homography(reference_frame: np.ndarray, ortho: np.ndarray, config: dict, logger: logging.Logger) -> np.ndarray:
+def validate_refinement_config(config: dict, logger: logging.Logger) -> None:
     """
-    Compute the homography matrix directly between the reference frame and the orthophoto.
+    Stop with an error on a cfg -> georef -> distortion -> mode outside DISTORTION_MODES.
+
+    Checked before any registration runs, so a typo does not cost a full orthophoto registration first.
     """
-    homography_reference_to_ortho = compute_homography(reference_frame, ortho, ('reference', 'ortho'), logger, **config)[0]
-    return homography_reference_to_ortho
+    mode = (config.get('distortion') or {}).get('mode', 'none')
+    if mode not in DISTORTION_MODES:
+        logger.error(f"Invalid cfg -> georef -> distortion -> mode '{mode}'; choose one of {list(DISTORTION_MODES)}.")
+        sys.exit(1)
 
 
-def get_reference_to_master_homography(reference_frame: np.ndarray, master_frame: np.ndarray, config: dict, logger: logging.Logger) -> np.ndarray:
+def compute_registration(img_src: np.ndarray, img_dst: np.ndarray, src_dst: tuple, location_id: str, config: dict,
+                         logger: logging.Logger, dst_model: PlanarModel | None = None) -> Registration:
     """
-    Compute the homography matrix between the reference frame and the master frame.
+    Register a source image onto a destination image and report the result.
+
+    `config` is the whole `cfg -> georef` section: `matching` is forwarded to stabilo, and
+    `refinement` and `distortion` control the refit (see registration.estimate_registration). The
+    stats line is logged as a warning below 50 inliers, and the inliers' coverage of the source
+    frame is checked against `coverage` (report_frame_coverage). Exits with status 1 when no
+    homography is found.
     """
-    homography_reference_to_master = compute_homography(reference_frame, master_frame, ('reference', 'master'), logger, **config)[0]
-    return homography_reference_to_master
+    registration = estimate_registration(img_src, img_dst, logger, config.get('refinement'), config.get('distortion'),
+                                         dst_model, **config['matching'])
+    if registration is None:
+        sys.exit(1)
+
+    stats_txt = registration.stats_text(src_dst)
+    if registration.inliers < 50:
+        logger.warning(stats_txt)
+    else:
+        logger.info(stats_txt)
+    height, width = img_src.shape[:2]
+    report_frame_coverage(registration.src_inliers, width, height, src_dst, location_id, config.get('coverage', {}), logger)
+    return registration
 
 
-def get_master_to_ortho_homography(master_frame: np.ndarray, ortho_folder: Path, master_folder: Path | None, location_id: str, recompute: bool, config:dict, logger: logging.Logger) -> np.ndarray:
+def report_frame_coverage(points: np.ndarray, width: int, height: int, src_dst: tuple, location_id: str,
+                          coverage_cfg: dict, logger: logging.Logger) -> dict:
     """
-    Get the homography matrix between the master frame and the orthophoto.
+    Log how much of the source frame a registration's inliers cover, and warn when it is too little.
+
+    Away from its inliers a homography is extrapolated, so positions there are less accurate. The
+    thresholds are cfg -> georef -> coverage -> warn_hull_share and warn_cell_share; a warning is
+    issued once per registration and location in a process. Returns the measures of inlier_coverage.
+    """
+    stats = inlier_coverage(points, width, height, coverage_cfg.get('grid', 6), coverage_cfg.get('min_points_per_cell', 3))
+    name = f"{src_dst[0]} -> {src_dst[1]}"
+    message = (f"Inliers of the '{name}' registration span {stats['hull_share']:.0%} of the {src_dst[0]} frame "
+               f"(convex hull) and cover {stats['cell_share']:.0%} of its grid cells.")
+    too_little = (stats['hull_share'] < coverage_cfg.get('warn_hull_share', 0.5)
+                  or stats['cell_share'] < coverage_cfg.get('warn_cell_share', 0.5))
+    key = (name, location_id)
+    if too_little and key not in _coverage_warnings_issued:
+        _coverage_warnings_issued.add(key)
+        logger.warning(message + " Positions far from the inliers are extrapolated and less accurate; see "
+                       "https://rfonod.github.io/geo-trax/guides/georeference/#registration-accuracy")
+    else:
+        logger.info(message)
+    return stats
+
+
+def report_track_coverage(x_local: np.ndarray, y_local: np.ndarray, inliers_ortho: dict, ortho_params: tuple,
+                          source_crs: str, target_crs: str, location_id: str, coverage_cfg: dict,
+                          logger: logging.Logger) -> dict:
+    """
+    Log the share of track points far from the nearest inlier of each registration step.
+
+    `inliers_ortho` maps a step name to its inlier positions in orthophoto pixels (None when the
+    step was loaded from a legacy cache without inliers). The distance limit is cfg -> georef ->
+    coverage -> max_distance_m; above warn_far_share a warning is issued, once per step and
+    location in a process. Returns `{step: share}`.
+    """
+    max_distance = coverage_cfg.get('max_distance_m', 25.0)
+    warn_share = coverage_cfg.get('warn_far_share', 0.1)
+    tracks = np.column_stack((x_local, y_local))
+    tracks = tracks[np.isfinite(tracks).all(axis=1)]
+    shares = {}
+    for step, points in inliers_ortho.items():
+        if points is None or len(points) == 0 or len(tracks) == 0:
+            logger.info(f"No inliers are available for the '{step}' registration (a cache written before v1.8.0), "
+                        f"so its coverage of the tracks is not checked.")
+            continue
+        inlier_x, inlier_y = ortho2local(points[:, 0], points[:, 1], ortho_params, source_crs, target_crs)
+        distance, _ = cKDTree(np.column_stack((inlier_x, inlier_y))).query(tracks)
+        share = float((distance > max_distance).mean())
+        shares[step] = share
+        message = (f"{share:.1%} of the track points lie more than {max_distance:g} m from the nearest inlier of the "
+                   f"'{step}' registration (median distance {np.median(distance):.1f} m).")
+        key = ('tracks', step, location_id)
+        if share > warn_share and key not in _coverage_warnings_issued:
+            _coverage_warnings_issued.add(key)
+            logger.warning(message + " The map is extrapolated there, so positions are less accurate.")
+        else:
+            logger.info(message)
+    return shares
+
+
+def get_master_to_ortho_registration(master_frame: np.ndarray, ortho_folder: Path, master_folder: Path | None,
+                                     location_id: str, recompute: bool, config: dict, logger: logging.Logger) -> tuple:
+    """
+    Get the master frame -> orthophoto model, from the per-location cache or by registration.
+
+    Returns `(model, inliers_ortho)`: a PlanarModel (with the master camera's radial distortion
+    when it was estimated) and the registration's inlier positions in orthophoto pixels, or None
+    when they are not cached.
+
+    With refinement disabled the legacy '<location_id>.txt' cache is used exactly as before
+    (get_master_to_ortho_homography). With refinement enabled the result is cached in
+    '<location_id>_registration.json' instead, so a legacy file, such as the one shipped with
+    Songdo Traffic, is never overwritten by a refined result.
+    """
+    folder = ortho_folder / 'master_frames' if master_folder is None else master_folder
+    if not (config.get('refinement') or {}).get('enabled', False):
+        homography, inliers_ortho = get_master_to_ortho_homography(master_frame, ortho_folder, master_folder, location_id,
+                                                                   recompute, config, logger)
+        height, width = master_frame.shape[:2]
+        return PlanarModel(homography, 0.0, 0.0, width, height), inliers_ortho
+
+    cache_filepath = folder / f'{location_id}{REGISTRATION_CACHE_SUFFIX}'
+    hashes = {
+        'master': compute_hash(master_frame),
+        'ortho': compute_file_hash(ortho_folder / (location_id + '.png')),
+        'matching': compute_matching_hash(config['matching']),
+        'refinement': compute_refinement_hash(config),
+    }
+    if cache_filepath.exists() and not recompute:
+        cached = read_registration_cache(cache_filepath, hashes, logger)
+        if cached is not None:
+            return cached
+
+    registration = compute_registration(master_frame, get_orthophoto(ortho_folder, location_id, logger), ('master', 'ortho'),
+                                        location_id, config, logger)
+    write_registration_cache(cache_filepath, registration, hashes, master_frame.shape, logger)
+    return registration.model, registration.dst_inliers
+
+
+def compute_refinement_hash(config: dict) -> str:
+    """
+    Hash of the cfg -> georef -> refinement and distortion blocks, stored in the refined cache.
+
+    The coverage block is left out: it changes only what is reported, not the registration.
+    """
+    return compute_config_hash({'refinement': config.get('refinement'), 'distortion': config.get('distortion')})
+
+
+def read_registration_cache(filepath: Path, hashes: dict, logger: logging.Logger) -> tuple | None:
+    """
+    Read a refined master -> orthophoto cache, or return None when it is stale or unreadable.
+
+    Returns `(model, inliers_ortho)` like get_master_to_ortho_registration.
+    """
+    try:
+        with open(filepath) as file:
+            cached = json.load(file)
+        if cached.get('format_version') != REGISTRATION_CACHE_VERSION:
+            logger.warning(f"'{filepath}' has another format version; recomputing the 'master -> orthophoto' registration.")
+            return None
+        stale = [name for name, value in hashes.items() if cached['hashes'].get(name) != value]
+        if stale:
+            logger.warning(f"The {', '.join(stale)} input(s) of '{filepath}' changed; recomputing the "
+                           f"'master -> orthophoto' registration.")
+            return None
+        width, height = cached['frame_size']
+        model = PlanarModel(np.array(cached['homography'], dtype=np.float64), float(cached['k1']), float(cached['k2']),
+                            int(width), int(height))
+        inliers_ortho = np.array(cached['inliers_ortho'], dtype=np.float64).reshape(-1, 2)
+    except Exception as e:
+        logger.warning(f"Cannot read the cached 'master -> orthophoto' registration '{filepath}' ({e}); recomputing it.")
+        return None
+    logger.info(f"Loaded 'master -> orthophoto' registration from: '{filepath}'. {cached.get('stats', '')}")
+    return model, inliers_ortho
+
+
+def write_registration_cache(filepath: Path, registration: Registration, hashes: dict, frame_shape: tuple,
+                             logger: logging.Logger) -> None:
+    """
+    Write a refined master -> orthophoto cache atomically.
+
+    The JSON file holds the homography (on undistorted master pixels), the radial coefficients, the
+    master frame size, the input hashes, the stats line and up to MAX_CACHED_INLIERS inlier pairs,
+    so later videos can check their tracks' coverage without registering again.
+    """
+    keep = np.arange(len(registration.src_inliers))
+    if len(keep) > MAX_CACHED_INLIERS:
+        keep = np.sort(np.random.default_rng(0).choice(keep, MAX_CACHED_INLIERS, replace=False))
+    height, width = frame_shape[:2]
+    content = {
+        'format_version': REGISTRATION_CACHE_VERSION,
+        'geotrax_version': __version__,
+        'homography': registration.model.homography.tolist(),
+        'k1': registration.model.k1,
+        'k2': registration.model.k2,
+        'frame_size': [width, height],
+        'hashes': hashes,
+        'stats': registration.stats_text(('master', 'ortho')),
+        'method': registration.method,
+        'inliers': registration.inliers,
+        'rms_px': registration.rms_px,
+        'radial_note': registration.radial_note,
+        'inliers_master': np.round(registration.src_inliers[keep], 2).tolist(),
+        'inliers_ortho': np.round(registration.dst_inliers[keep], 2).tolist(),
+    }
+    try:
+        filepath.parent.mkdir(parents=True, exist_ok=True)
+        with atomic_output(filepath) as tmp_filepath, open(tmp_filepath, 'w') as file:
+            json.dump(content, file, indent=1)
+    except Exception as e:
+        logger.error(f"Failed to save 'master -> orthophoto' registration to '{filepath}' due to: {e}")
+        sys.exit(1)
+    logger.info(f"Computed and saved 'master -> orthophoto' registration to: '{filepath}'.")
+
+
+def get_master_to_ortho_homography(master_frame: np.ndarray, ortho_folder: Path, master_folder: Path | None, location_id: str, recompute: bool, config: dict, logger: logging.Logger) -> tuple:
+    """
+    Get the legacy (unrefined) homography between the master frame and the orthophoto.
+
+    Used when cfg -> georef -> refinement -> enabled is false. `config` is the whole cfg -> georef
+    section. Returns `(homography, inliers_ortho)`; the inliers are None when the homography comes
+    from the cache, which does not store them.
 
     The result is cached per location in '<master folder>/<location_id>.txt', shared by every video
     of that location. An unreadable cache (empty or torn by an interrupted write) is recomputed
@@ -638,7 +872,7 @@ def get_master_to_ortho_homography(master_frame: np.ndarray, ortho_folder: Path,
 
     current_master_hash = compute_hash(master_frame)
     current_ortho_hash = compute_file_hash(ortho_folder / (location_id + '.png'))
-    current_matching_hash = compute_matching_hash(config)
+    current_matching_hash = compute_matching_hash(config['matching'])
 
     if homography_filepath.exists() and not recompute:
         try:
@@ -656,20 +890,22 @@ def get_master_to_ortho_homography(master_frame: np.ndarray, ortho_folder: Path,
                     f"Re-run with '--recompute' if the orthophoto or the 'georef -> matching' settings have changed."
                 )
                 logger.info(f"Loaded 'master -> orthophoto' homography from: '{homography_filepath}'.")
-                return homography_master_to_ortho
+                return homography_master_to_ortho, None
             elif saved['Ortho_Hash'] != current_ortho_hash:
                 logger.warning("Orthophoto has changed. Recomputing 'master -> orthophoto' homography.")
             elif saved['Matching_Hash'] != current_matching_hash:
                 logger.warning("Matching configuration has changed. Recomputing 'master -> orthophoto' homography.")
             else:
                 logger.info(f"Loaded 'master -> orthophoto' homography from: '{homography_filepath}'.")
-                return homography_master_to_ortho
+                return homography_master_to_ortho, None
         except Exception as e:
             logger.warning(
                 f"Cannot read the cached 'master -> orthophoto' homography '{homography_filepath}' ({e}); recomputing it."
             )
 
-    homography_master_to_ortho, stats_txt = compute_homography(master_frame, get_orthophoto(ortho_folder, location_id, logger), ('master', 'ortho'), logger, **config)
+    registration = compute_registration(master_frame, get_orthophoto(ortho_folder, location_id, logger), ('master', 'ortho'),
+                                        location_id, config, logger)
+    homography_master_to_ortho, stats_txt = registration.model.homography, registration.stats_text(('master', 'ortho'))
     try:
         with atomic_output(homography_filepath) as tmp_filepath, open(tmp_filepath, 'w') as file:
             np.savetxt(file, homography_master_to_ortho.reshape(1, -1), fmt='%.20g', delimiter=',')
@@ -685,7 +921,7 @@ def get_master_to_ortho_homography(master_frame: np.ndarray, ortho_folder: Path,
         sys.exit(1)
     logger.info(f"Computed and saved 'master -> orthophoto' homography to: '{homography_filepath}'.")
 
-    return homography_master_to_ortho
+    return homography_master_to_ortho, registration.dst_inliers
 
 
 def compute_hash(image: np.ndarray) -> str:
@@ -748,37 +984,6 @@ def parse_homography_cache_fields(lines: list) -> dict:
             if separator:
                 fields[key] = value
     return fields
-
-
-def compute_homography(img_src: np.ndarray, img_dst: np.ndarray, src_dst: tuple, logger: logging.Logger,
-                       **matching_cfg) -> tuple:
-    """
-    Compute homography between a source image and a destination image.
-
-    `matching_cfg` is the `cfg -> georef -> matching` block, forwarded verbatim to
-    estimate_homography(), which supplies the defaults and pins the registration geometry.
-    New stabilo parameters therefore need adding only to the config.
-
-    Set `gpu=True` (with `gpu_device_id`) to CUDA-accelerate registration. stabilo only
-    GPU-accelerates the ORB detector, so this requires `detector_name='orb'` and a CUDA-enabled
-    OpenCV build; otherwise stabilo raises ValueError (no CPU fallback). For the learning-based
-    detectors use `device='cuda'` instead; stabilo rejects combining them with `gpu=True`.
-    """
-    homography, inliers_count, num_matches, num_keypoints = estimate_homography(
-        img_src, img_dst, logger, **matching_cfg
-    )
-
-    if homography is None:
-        sys.exit(1)
-
-    n_src_kpts, n_dst_kpts = num_keypoints
-    stats_txt = f"Keypoints in {src_dst[0]} frame: {n_src_kpts}, in {src_dst[1]}: {n_dst_kpts}. Inliers: {inliers_count} out of {num_matches} matches"
-    if inliers_count < 50:
-        logger.warning(stats_txt)
-    else:
-        logger.info(stats_txt)
-
-    return homography, stats_txt
 
 
 def apply_homography(input_x: np.ndarray, input_y: np.ndarray, homography: np.ndarray) -> tuple:
@@ -914,21 +1119,26 @@ def ortho2local(ortho_x: np.ndarray, ortho_y: np.ndarray, ortho_params: tuple, s
     return x_local, y_local
 
 
-def frame2local(points_px: np.ndarray, homography: np.ndarray, ortho_params: tuple, source_crs: str, target_crs: str) -> np.ndarray:
+def frame2local(points_px: np.ndarray, model: PlanarModel | np.ndarray, ortho_params: tuple, source_crs: str, target_crs: str) -> np.ndarray:
     """
     Convert frame coordinates to local coordinates.
+
+    `model` is the reference frame -> orthophoto PlanarModel, or a plain 3x3 homography.
     """
-    x_px, y_px = points_px[:, 0], points_px[:, 1]
-    x_ortho, y_ortho = apply_homography(x_px, y_px, homography)
+    if not isinstance(model, PlanarModel):
+        model = PlanarModel(np.asarray(model, dtype=np.float64))
+    x_ortho, y_ortho = model.apply(points_px).T
     x_local, y_local = ortho2local(x_ortho, y_ortho, ortho_params, source_crs, target_crs)
 
     return np.array([x_local, y_local]).T
 
 
-def convert_dimensions(track_ids: np.ndarray, veh_dim_px: np.ndarray, frame_size: tuple, homography: np.ndarray,
+def convert_dimensions(track_ids: np.ndarray, veh_dim_px: np.ndarray, frame_size: tuple, model: PlanarModel | np.ndarray,
                        ortho_params: tuple, source_crs: str, target_crs: str) -> tuple:
     """
-    Convert dimensions from pixels to meters.
+    Convert dimensions from pixels to meters, at the centre of the reference frame.
+
+    `model` is the reference frame -> orthophoto PlanarModel, or a plain 3x3 homography.
     """
     veh_length_px, veh_width_px = veh_dim_px.T
     veh_length_real = np.full(len(veh_length_px), np.nan)
@@ -945,7 +1155,7 @@ def convert_dimensions(track_ids: np.ndarray, veh_dim_px: np.ndarray, frame_size
             p2_px = p1_px + [0, width_px / 2]
             p3_px = p1_px + [length_px / 2, 0]
             points_px = np.array([p1_px, p2_px, p3_px])
-            points_real = frame2local(points_px, homography, ortho_params, source_crs, target_crs)
+            points_real = frame2local(points_px, model, ortho_params, source_crs, target_crs)
             p1, p2, p3 = points_real
 
             length_real = 2 * np.linalg.norm(p1 - p3)
@@ -1157,15 +1367,26 @@ def save_georeferenced_data(source: Path, georeferenced_df: pd.DataFrame, logger
     logger.info(f"Georeferenced data saved to: '{georeferenced_results_filepath}'.")
 
 
-def save_homography(source: Path, homography: np.ndarray, logger: logging.Logger, output_cfg: dict = None) -> None:
+def save_homography(source: Path, model: PlanarModel | np.ndarray, logger: logging.Logger, output_cfg: dict = None) -> None:
     """
-    Save the computed homography to a .txt file.
+    Save the reference frame -> orthophoto map to the '_geo_transf' .txt file.
+
+    The first line holds the 3x3 homography, row by row, as before v1.8.0. When the model carries a
+    radial lens-distortion term, the homography acts on undistorted reference pixels, and a '#'
+    comment after it records k1, k2 and the frame size (np.loadtxt skips it).
     """
+    if not isinstance(model, PlanarModel):
+        model = PlanarModel(np.asarray(model, dtype=np.float64))
+    footer = ''
+    if model.has_distortion:
+        footer = (f"Radial distortion of the reference frame, removed before the homography: k1={model.k1!r}, k2={model.k2!r}, "
+                  f"frame_size={model.width}x{model.height}; q_u = q (1 + k1 r^2 + k2 r^4), q relative to the frame centre "
+                  f"in units of half the frame width")
     geo_transf_filepath = build_result_path(source, 'geo_transformations', output_cfg)
     get_output_dir(source, output_cfg).mkdir(parents=True, exist_ok=True)
     try:
         with atomic_output(geo_transf_filepath) as tmp_filepath:
-            np.savetxt(tmp_filepath, homography.reshape(1, -1), fmt='%.20g', delimiter=',')
+            np.savetxt(tmp_filepath, model.homography.reshape(1, -1), fmt='%.20g', delimiter=',', footer=footer)
     except Exception as e:
         logger.error(f"Failed to save 'reference -> orthophoto' homography '{geo_transf_filepath}' due to: {e}")
         sys.exit(1)
@@ -1207,6 +1428,10 @@ def add_georeferencing_args(group) -> dict:
                 help="CUDA device index used when georeferencing GPU is enabled.")
     add_cfg_arg(group, "--geo-detector", "-gdet", choices=DETECTOR_CHOICES, cfg='georef.matching.detector_name', paths=paths,
                 help="Georeferencing registration detector. Classical (OpenCV): orb, sift, rsift, brisk, kaze, akaze. Learning-based (kornia, use --geo-device): xfeat, disk, dedode, keynet, loftr. CAUTION: the reference frame is registered against a north-up orthophoto, so the pair can differ by an arbitrary rotation - only keynet and the classical detectors are rotation invariant. Orthophotos are also very large; lower cfg -> georef -> matching -> downsample_ratio before using a learned detector.")
+    add_cfg_arg(group, "--geo-refine", action=argparse.BooleanOptionalAction, cfg='georef.refinement.enabled', paths=paths,
+                help="Refine each georeferencing registration by guided matching over the whole frame (--no-geo-refine: MAGSAC++ estimate only, as before v1.8.0).")
+    add_cfg_arg(group, "--geo-distortion", choices=list(DISTORTION_MODES), cfg='georef.distortion.mode', paths=paths,
+                help="Radial lens distortion of the drone camera, estimated with each refined registration: 'none', 'estimate' (always), or 'auto' (kept only where it improves the fit).")
     add_cfg_arg(group, "--geo-device", "-gdev", choices=DEVICE_CHOICES, cfg='georef.matching.device', paths=paths,
                 help="Torch device for the learning-based georeferencing detectors/matchers ('auto' picks cuda > mps > cpu); ignored by the classical detectors and independent of --geo-gpu (OpenCV CUDA).")
     return paths
