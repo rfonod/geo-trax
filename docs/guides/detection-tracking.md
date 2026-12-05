@@ -44,7 +44,7 @@ The plots below are Figure 4 of the paper, for the shipped model on the same tes
 </div>
 
 !!! note "Songdo Vision v2"
-    These results were measured on Songdo Vision v1. [Songdo Vision v2](https://doi.org/10.5281/zenodo.21728430) is an annotation-quality release whose test split holds 55,528 vehicles, so the numbers above should not be compared directly with results reported on v2. The model has not been retrained or re-evaluated on v2.
+    These results were measured on Songdo Vision v1. [Songdo Vision v2](https://doi.org/10.5281/zenodo.21728430) is an annotation-quality release whose test split holds 55,528 vehicles, so the numbers above should not be compared directly with results reported on v2. The model has not been retrained or re-evaluated on v2. To train or evaluate on v2, Ultralytics downloads it with `data=songdo-vision.yaml` ([docs page](https://docs.ultralytics.com/datasets/detect/songdo-vision/)), and the same frames with oriented boxes with `data=songdo-vision-obb.yaml` ([docs page](https://docs.ultralytics.com/datasets/obb/songdo-vision-obb/)).
 
 ## Classes
 
