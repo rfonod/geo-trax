@@ -6,6 +6,38 @@ Homography estimation between two images through a [Stabilo](https://rfonod.gith
 
 ::: geotrax.utils.registration.estimate_homography
 
+::: geotrax.utils.registration.estimate_registration
+
+::: geotrax.utils.registration.Registration
+
+## Refinement and lens distortion
+
+`estimate_registration` refines stabilo's MAGSAC++ estimate over the whole frame and can estimate the source camera's radial distortion; the [Georeference](../../guides/georeference.md#registration-accuracy) guide explains when and why.
+
+::: geotrax.utils.registration.PlanarModel
+
+::: geotrax.utils.registration.undistort_points
+
+::: geotrax.utils.registration.project
+
+::: geotrax.utils.registration.guided_matches
+
+::: geotrax.utils.registration.fit_planar_model
+
+::: geotrax.utils.registration.inlier_coverage
+
+::: geotrax.utils.registration.DISTORTION_MODES
+
+::: geotrax.utils.registration.MAX_RADIAL_SHIFT
+
+::: geotrax.utils.registration.GUIDED_CANDIDATES
+
+::: geotrax.utils.registration.GUIDED_CHUNK
+
+::: geotrax.utils.registration.DEFAULT_SEARCH_RADII_PCT
+
+::: geotrax.utils.registration.REFITS_PER_RADIUS
+
 ## Settings
 
 ::: geotrax.utils.registration.DEFAULT_STABILIZER_KWARGS

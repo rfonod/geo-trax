@@ -21,7 +21,7 @@ from geotrax.georeference import (
     check_crs,
     compute_acceleration,
     compute_hash,
-    compute_homography,
+    compute_registration,
     compute_kinematics,
     compute_matching_hash,
     compute_speed,
@@ -74,16 +74,16 @@ def test_gpu_flags_forwarded_to_stabilizer():
     assert kwargs['gpu_device_id'] == 3
 
 
-def test_compute_homography_defaults_gpu_off():
+def _georef_config(**matching):
+    """A cfg -> georef section with refinement off, so a mocked Stabilizer's estimate is used as is."""
+    return {'matching': matching, 'refinement': {'enabled': False}, 'distortion': {'mode': 'none'}, 'coverage': {}}
+
+
+def test_compute_registration_defaults_gpu_off():
     """The georef default path leaves GPU disabled (device 0)."""
-    mock_stab = MagicMock()
-    mock_stab.get_cur_trans_matrix.return_value = np.eye(3)
-    mock_stab.get_cur_num_keypoints.return_value = (12, 10)
-    mock_stab.get_cur_inliers_count.return_value = 60
-    mock_stab.get_cur_num_matches.return_value = 80
     img = np.zeros((4, 4), dtype=np.uint8)
-    with patch('geotrax.utils.registration.Stabilizer', return_value=mock_stab) as ctor:
-        compute_homography(img, img, ('reference', 'ortho'), logger)
+    with patch('geotrax.utils.registration.Stabilizer', return_value=_mock_stabilizer()) as ctor:
+        compute_registration(img, img, ('reference', 'ortho'), 'X', _georef_config(), logger)
     _, kwargs = ctor.call_args
     assert kwargs['gpu'] is False
     assert kwargs['gpu_device_id'] == 0
@@ -115,17 +115,18 @@ def _mock_stabilizer(homography=None):
     mock_stab.get_cur_num_keypoints.return_value = (12, 10)
     mock_stab.get_cur_inliers_count.return_value = 60
     mock_stab.get_cur_num_matches.return_value = 80
+    points = np.array([[0.5, 0.5], [3.5, 0.5], [3.5, 3.5], [0.5, 3.5]], dtype=np.float32)
+    mock_stab.get_cur_matches.return_value = (points, points.copy(), np.ones(4, dtype=bool))
+    mock_stab.get_ransac_reproj_threshold.return_value = 3.0
     return mock_stab
 
 
-def test_compute_homography_forwards_arbitrary_matching_keys():
+def test_compute_registration_forwards_arbitrary_matching_keys():
     """New stabilo keys must reach the Stabilizer without a signature change here."""
     img = np.zeros((4, 4), dtype=np.uint8)
+    config = _georef_config(detector_name='keynet', device='cuda', downsample_ratio=0.25, loftr_weights='indoor')
     with patch('geotrax.utils.registration.Stabilizer', return_value=_mock_stabilizer()) as ctor:
-        compute_homography(
-            img, img, ('reference', 'ortho'), logger,
-            detector_name='keynet', device='cuda', downsample_ratio=0.25, loftr_weights='indoor',
-        )
+        compute_registration(img, img, ('reference', 'ortho'), 'X', config, logger)
     _, kwargs = ctor.call_args
     assert kwargs['detector_name'] == 'keynet'
     assert kwargs['device'] == 'cuda'
