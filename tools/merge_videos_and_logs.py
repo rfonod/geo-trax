@@ -12,7 +12,8 @@ DJI drones automatically split continuous recordings into multiple smaller files
 (typically capped at ~4 GB to remain within FAT32 file-system limits), so a single
 hover session produces several .mp4/.srt file pairs. This tool concatenates them in
 sorted filename order into a single .mp4 and a single .srt that span the full session.
-The merged .srt preserves correct wall-clock timestamps and frame counters across files.
+The merged .srt holds exactly one entry per frame of the merged video: entry n belongs
+to frame n (see 'Frame alignment' below).
 
 The merged files serve as input to tools/cut_merged_videos_and_logs.py, which cuts
 them into labelled clips according to user-defined cut specification files. Cutting
@@ -48,6 +49,9 @@ Options:
                                Produces <output_stem>.mp4 and <output_stem>.srt per session.
   -ve, --video-ext <str>     : Video file extension to search for, including the leading
                                dot (default: '.MP4'). Case-insensitive.
+  -jm, --jump-ms <float>     : Report a step of the drone clock between two consecutive
+                               logged frames below 0 or above this many milliseconds as a
+                               clock jump (default: 100).
   -ow, --overwrite           : Overwrite existing merged output files (default: skip).
   -dr, --dry-run             : Simulate merging without writing any files (default: off).
   -lp, --log-path <str>      : Where to write logs: a directory or a full file path;
@@ -84,8 +88,38 @@ Input:
 
 Output (per discovered session, written to the mirrored path under <output_dir>):
 - <output_stem>.mp4 : Merged video (stream-copy concatenation, no re-encoding).
-- <output_stem>.srt : Merged DJI SRT flight log with adjusted timestamps and frame
-                      counters. Written only when at least one SRT companion is found.
+- <output_stem>.srt : Merged DJI SRT flight log, one entry per merged video frame, with
+                      SRT time codes and frame counters renumbered for the merged video.
+                      Written only when at least one SRT companion is found.
+
+Frame alignment (changed in geo-trax 1.7.0):
+- Entry n of a clip's SRT (counted from 1) belongs to the clip's video frame n. A DJI clip
+  has one frame more than its SRT has entries, so its last frame is unlogged. Each clip's
+  frames are counted with ffprobe, and every frame its SRT does not cover gets a
+  placeholder entry marked [color_md : unlogged], with the position and camera settings of
+  the entry it is counted from and a time counted on at the video's frame rate from the
+  last logged frame before it (or back from the first one after it, at the start of a
+  session). Before 1.7.0 the placeholders were missing, so the frames of a flight's k-th
+  clip (k = 0, 1, ...) took the entry of the frame k later: times and positions up to a few
+  frames late, with a two-frame step where one clip ended and the next began. Merge such
+  sessions again with --overwrite.
+- A clip whose SRT does not hold one entry fewer than its frames is reported:
+  * fewer entries (an SRT the drone stopped writing, or none at all): the frames it does
+    not cover get placeholders. An entry cut off midway is left out first. A missing SRT
+    in the middle of a session no longer stops the SRT merge; when the run of
+    placeholders crosses into another clip, the time it predicts for the next logged frame
+    is checked, and a mismatch (a recording pause or a clock jump) is reported, since
+    those times are then approximate;
+  * more entries (e.g. a clip trimmed after recording, whose SRT still covers the whole
+    clip): the first entries are used, one per frame, which is right when the trim removed
+    the end of the clip.
+- Entries a drone wrote as copies of one entry where the real SRT was missing (marked
+  [color_md : COPIED]) keep their marker and are re-timed like placeholders.
+- Every jump of the drone's clock in the flight (a step between two consecutive logged
+  frames of one clip below 0 or above --jump-ms) is reported with its merged frame, clip
+  and size, whether it falls in a hover or in transit. The times are left as logged;
+  the cutting tool says which cuts follow or contain a jump (see its docstring for the
+  options to correct them).
 
 Notes:
 - Video merging uses ffmpeg stream-copy (no quality loss, very fast).
@@ -94,11 +128,11 @@ Notes:
   formats used across DJI drone families are handled automatically.
 - GPS coordinates and other telemetry fields in the SRT content are preserved
   verbatim from the original per-flight files.
-- The cutting tool reads the merged SRT block index as the video frame number, so a
-  flight without a usable SRT (missing, empty or unparseable) is only tolerated at the
-  end of a session, where its time window is simply absent from the merged SRT (with a
-  warning). Anywhere else it would shift the telemetry of every later flight, so the
-  session's SRT is not merged (with an error) while its video still is.
+- The cutting tool takes entry n of the merged SRT as frame n of the merged video, which
+  the frame alignment above makes true.
+- Frames are counted with ffprobe (the container's frame count, or the number of video
+  packets where the container has none); a clip that cannot be probed stops the SRT merge
+  of its session.
 - Existing output files are skipped unless --overwrite is specified.
 - Files named <output_stem>.* are never taken as input, so a re-run into the default
   output location (<source_dir>) cannot merge a previous merged video into itself.
@@ -128,11 +162,21 @@ from __future__ import annotations
 
 import argparse
 import logging
-import re
 import subprocess
 import tempfile
 from pathlib import Path
 
+import numpy as np
+
+from geotrax.utils.flight_log import (
+    DEFAULT_JUMP_MS,
+    ClipLog,
+    align_clips,
+    clock_jumps,
+    probe_video,
+    read_srt,
+    write_srt,
+)
 from geotrax.utils.logging_utils import setup_logger
 
 
@@ -214,40 +258,6 @@ def _find_companion_srt(video: Path, logger: logging.Logger) -> Path | None:
     return None
 
 
-def _read_srt_blocks(srt_file: Path) -> list[dict]:
-    """Read an SRT file with normalised line endings and parse it into blocks."""
-    text = srt_file.read_text(encoding='utf-8', errors='replace').replace('\r\n', '\n').replace('\r', '\n')
-    return _parse_srt_blocks(text)
-
-
-def select_srt_files(pairs: list[tuple[Path, Path | None]], logger: logging.Logger) -> list[Path] | None:
-    """Return the SRT files to merge, or None when a missing one would misalign the merged log.
-
-    The cutting tool treats the merged SRT block index as the global video frame number. A flight
-    without a usable SRT (missing, empty, or with no parseable blocks) contributes video frames but
-    no blocks, so every later flight's telemetry would be attributed to frames that are too early by
-    that flight's whole length. Such flights are therefore only tolerated at the end of the session.
-    """
-    usable = [srt is not None and bool(_read_srt_blocks(srt)) for _, srt in pairs]
-    n_usable = sum(usable)
-    if not n_usable:
-        return []
-    if not all(usable[:n_usable]):
-        gaps = ', '.join(video.name for (video, _), ok in zip(pairs, usable) if not ok)
-        logger.error(
-            f"No usable SRT for {gaps}, which is not at the end of the session; merging the other SRTs "
-            f"would shift the telemetry of every later flight against the video frames. The merged SRT "
-            f"is not written for this session; restore the missing SRT(s) and re-run with --overwrite."
-        )
-        return None
-    if n_usable < len(pairs):
-        logger.warning(
-            f"{len(pairs) - n_usable} trailing flight(s) have no usable SRT; their metadata will be absent "
-            f"from the end of the merged log."
-        )
-    return [srt for (_, srt), ok in zip(pairs, usable) if ok]
-
-
 def merge_videos(
     video_files: list[Path],
     output_path: Path,
@@ -307,121 +317,60 @@ def _concat_quote(path: Path) -> str:
 
 
 def merge_srt_files(
-    srt_files: list[Path],
+    pairs: list[tuple[Path, Path | None]],
     output_path: Path,
     overwrite: bool,
     dry_run: bool,
+    jump_ms: float,
     logger: logging.Logger,
 ) -> bool:
-    """Merge SRT flight logs into a single file with adjusted timestamps and frame counters."""
+    """Merge the clips' SRT flight logs into one log with exactly one entry per merged video frame.
+
+    Each clip's frames are counted with ffprobe, its log is checked against them, and the frames it
+    did not log (always its last one) get placeholder entries (see geotrax.utils.flight_log), so that
+    entry n of the merged log belongs to frame n of the merged video. Every jump of the drone's
+    clock in the flight is reported with its merged frame, clip and size.
+    """
     if output_path.exists() and not overwrite:
         logger.info(f"Merged SRT already exists at '{output_path}'; skipping (use --overwrite to force).")
         return True
 
-    logger.info(f"Merging {len(srt_files)} SRT file(s) into '{output_path.name}':")
-    for srt in srt_files:
-        logger.info(f"  + {srt.name}")
+    logger.info(f"Merging the flight logs of {len(pairs)} clip(s) into '{output_path.name}':")
+    clips = []
+    for video, srt in pairs:
+        try:
+            frames, fps = probe_video(video)
+        except (subprocess.CalledProcessError, OSError, ValueError) as e:
+            logger.error(f"Cannot count the frames of '{video.name}' ({e}); the merged SRT is not written.")
+            return False
+        entries, incomplete = read_srt(srt) if srt is not None else ([], 0)
+        source = f'from {srt.name}' if srt is not None else '(no log)'
+        logger.info(f"  + {video.name}: {frames} frames, {len(entries)} log entries {source}")
+        clips.append(ClipLog(video.name, frames, fps, entries, incomplete))
 
-    merged_blocks: list[dict] = []
-    time_offset_ms = 0
-    frame_offset = 0
-
-    for srt_file in srt_files:
-        blocks = _read_srt_blocks(srt_file)
-        if not blocks:
-            logger.warning(f"No SRT blocks parsed from '{srt_file.name}'; skipping.")
-            continue
-
-        for block in blocks:
-            merged_blocks.append({
-                'start_ms': block['start_ms'] + time_offset_ms,
-                'end_ms': block['end_ms'] + time_offset_ms,
-                'content': _update_srt_frame_count(block['content'], frame_offset),
-            })
-
-        time_offset_ms += blocks[-1]['end_ms']
-        last_fc = _get_last_frame_count(blocks)
-        if last_fc is not None:
-            frame_offset += last_fc
-
-    if not merged_blocks:
-        logger.error("No SRT blocks could be merged.")
+    try:
+        entries = align_clips(clips, logger, jump_ms)
+    except ValueError as e:
+        logger.error(f"No SRT blocks could be merged: {e}.")
         return False
 
-    srt_text = _blocks_to_srt(merged_blocks)
+    rates = [clip.fps for clip in clips for _ in range(clip.frames)]
+    starts = np.cumsum([0] + [clip.frames for clip in clips])
+    for jump in clock_jumps(entries, rates, jump_ms):
+        clip = clips[int(np.searchsorted(starts, jump.frame - 1, side='right')) - 1]
+        logger.warning(f"Clock jump of {jump.size_ms / 1000:+.3f} s at merged frame {jump.frame} ('{clip.name}'): "
+                       f"{jump.before:%H:%M:%S.%f} -> {jump.after:%H:%M:%S.%f}. Every later time of the flight is on "
+                       "the clock after the jump.")
+    placeholders = sum(entry.kind == 'unlogged' for entry in entries)
+    logger.info(f"Merged log: {len(entries)} entries for {len(entries)} frames, {placeholders} placeholder(s).")
 
     if dry_run:
-        logger.info(f"[dry-run] Would write merged SRT ({len(merged_blocks)} blocks) to '{output_path}'.")
+        logger.info(f"[dry-run] Would write merged SRT ({len(entries)} entries) to '{output_path}'.")
         return True
 
-    output_path.write_text(srt_text, encoding='utf-8')
+    write_srt(entries, rates, output_path)
     logger.notice(f"Merged SRT saved to '{output_path}'.")
     return True
-
-
-def _srt_ts_to_ms(ts: str) -> int:
-    """Convert SRT timestamp 'HH:MM:SS,mmm' to milliseconds."""
-    h, m, rest = ts.split(':')
-    s, ms = rest.split(',')
-    return int(h) * 3_600_000 + int(m) * 60_000 + int(s) * 1_000 + int(ms)
-
-
-def _ms_to_srt_ts(ms: int) -> str:
-    """Convert milliseconds to SRT timestamp 'HH:MM:SS,mmm'."""
-    h, rem = divmod(ms, 3_600_000)
-    m, rem = divmod(rem, 60_000)
-    s, msec = divmod(rem, 1_000)
-    return f'{h:02d}:{m:02d}:{s:02d},{msec:03d}'
-
-
-def _parse_srt_blocks(text: str) -> list[dict]:
-    """Parse SRT text into a list of block dicts (start_ms, end_ms, content)."""
-    blocks = []
-    for raw in re.split(r'\n\s*\n', text.strip()):
-        lines = raw.strip().splitlines()
-        if len(lines) < 3:
-            continue
-        timing_match = re.match(
-            r'(\d{2}:\d{2}:\d{2},\d{3})\s*-->\s*(\d{2}:\d{2}:\d{2},\d{3})',
-            lines[1].strip(),
-        )
-        if not timing_match:
-            continue
-        blocks.append({
-            'start_ms': _srt_ts_to_ms(timing_match.group(1)),
-            'end_ms': _srt_ts_to_ms(timing_match.group(2)),
-            'content': '\n'.join(lines[2:]),
-        })
-    return blocks
-
-
-def _get_last_frame_count(blocks: list[dict]) -> int | None:
-    """Extract the frame counter value from the last block's content."""
-    match = re.search(r'(?:FrameCnt|SrtCnt)\s*:\s*(\d+)', blocks[-1]['content'])
-    return int(match.group(1)) if match else None
-
-
-def _update_srt_frame_count(content: str, offset: int) -> str:
-    """Add offset to the FrameCnt / SrtCnt value in an SRT block's content."""
-    if offset == 0:
-        return content
-    return re.sub(
-        r'((?:FrameCnt|SrtCnt)\s*:\s*)(\d+)',
-        lambda m: m.group(1) + str(int(m.group(2)) + offset),
-        content,
-    )
-
-
-def _blocks_to_srt(blocks: list[dict]) -> str:
-    """Serialise merged blocks to SRT text with sequential 1-based indices."""
-    parts = []
-    for i, block in enumerate(blocks, start=1):
-        parts.append(
-            f'{i}\n'
-            f'{_ms_to_srt_ts(block["start_ms"])} --> {_ms_to_srt_ts(block["end_ms"])}\n'
-            f'{block["content"]}\n'
-        )
-    return '\n'.join(parts)
 
 
 def parse_cli_args() -> argparse.Namespace:
@@ -433,6 +382,9 @@ def parse_cli_args() -> argparse.Namespace:
     parser.add_argument('--output-dir', '-od', type=Path, default=None, help='Root directory for merged output files; subdirectory structure under <source_dir> is mirrored (default: <source_dir>).')
     parser.add_argument('--output-stem', '-os', type=str, default='0_merged', help="Stem for merged output filenames (default: '0_merged').")
     parser.add_argument('--video-ext', '-ve', type=str, default='.MP4', help="Video file extension to search for, including the leading dot (default: '.MP4'). Case-insensitive.")
+    parser.add_argument('--jump-ms', '-jm', type=float, default=DEFAULT_JUMP_MS,
+                        help='Report a step of the drone clock between two consecutive logged frames below 0 or '
+                             f'above this many milliseconds as a clock jump (default: {DEFAULT_JUMP_MS:g}).')
     parser.add_argument('--overwrite', '-ow', action='store_true', help='Overwrite existing merged output files (default: skip).')
     parser.add_argument('--dry-run', '-dr', action='store_true', help='Simulate merging without writing any files (default: off).')
     parser.add_argument('--log-path', '-lp', type=Path, default=None, help='Where to write logs: a directory or a full file path; defaults to a platform-specific log directory.')
@@ -476,13 +428,11 @@ def main() -> None:
         output_srt = out_dir / f'{args.output_stem}.srt'
 
         video_files = [v for v, _ in pairs]
-        srt_files = select_srt_files(pairs, logger)
-
         merge_videos(video_files, output_video, args.overwrite, args.dry_run, logger)
 
-        if srt_files:
-            merge_srt_files(srt_files, output_srt, args.overwrite, args.dry_run, logger)
-        elif srt_files is not None:
+        if any(srt is not None for _, srt in pairs):
+            merge_srt_files(pairs, output_srt, args.overwrite, args.dry_run, args.jump_ms, logger)
+        else:
             logger.warning("No SRT flight logs found in this session; only the video will be merged.")
 
 
