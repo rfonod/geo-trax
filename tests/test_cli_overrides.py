@@ -32,7 +32,7 @@ def cfg():
     return {
         'output': {'folder': 'results', 'tracks_postfix': ''},
         'processing': {'cut_frame_left': 0, 'cut_frame_right': None},
-        'extraction': {'interpolate': False, 'sahi': {'enable': False, 'slice_height': 1080}},
+        'extraction': {'interpolate': False, 'dimension_estimation': {'gsd': 0.0545, 'r0': 2.5}},
         'stabilo': {'gpu': False, 'detector_name': 'orb', 'max_features': 2000},
         'georef': {'matching': {'gpu': False, 'detector_name': 'rsift', 'downsample_ratio': 1.0}},
         'ultralytics': {'conf': 0.25, 'classes': [0, 1, 2, 3]},
@@ -45,15 +45,15 @@ def cfg():
 def test_leaf_paths_treats_null_as_a_leaf_and_sections_as_branches(cfg):
     paths = set(_iter_leaf_paths(cfg))
     assert 'processing.cut_frame_right' in paths  # a null value is still a settable leaf
-    assert 'extraction.sahi.enable' in paths      # nesting is followed all the way down
-    assert 'extraction.sahi' not in paths         # a section is not itself settable
+    assert 'extraction.dimension_estimation.gsd' in paths  # nesting is followed all the way down
+    assert 'extraction.dimension_estimation' not in paths  # a section is not itself settable
     assert 'stabilo' not in paths
 
 
 def test_set_by_path_creates_missing_intermediate_sections():
     target = {}
-    _set_by_path(target, 'extraction.sahi.enable', True)
-    assert target == {'extraction': {'sahi': {'enable': True}}}
+    _set_by_path(target, 'extraction.dimension_estimation.gsd', 0.05)
+    assert target == {'extraction': {'dimension_estimation': {'gsd': 0.05}}}
 
 
 def test_get_by_path_missing_key_is_distinguishable_from_null(cfg):
@@ -97,6 +97,27 @@ def test_unknown_key_aborts_with_a_suggestion(cfg, caplog):
     with caplog.at_level(logging.CRITICAL), pytest.raises(SystemExit):
         apply_cli_overrides(cfg, ['cnf=0.3'], None, logger)
     assert 'ultralytics.conf' in caplog.text
+
+
+def test_a_removed_sahi_key_points_to_tiling(cfg, caplog):
+    with caplog.at_level(logging.CRITICAL), pytest.raises(SystemExit):
+        apply_cli_overrides(cfg, ['sahi.enable=true'], None, logger)
+    assert '--tile H W' in caplog.text
+
+
+@pytest.mark.parametrize(('raw', 'expected'), [('true', True), ('1280', 1280), ('[1080, 1920]', [1080, 1920])])
+def test_tile_accepts_every_form_ultralytics_does(cfg, raw, expected):
+    """`tile` ships as false, yet a size or an [h, w] window is just as valid."""
+    cfg['ultralytics']['tile'] = False
+    apply_cli_overrides(cfg, [f'tile={raw}'], None, logger)
+    assert cfg['ultralytics']['tile'] == expected
+
+
+def test_union_typed_keys_still_reject_other_types(cfg, caplog):
+    cfg['ultralytics']['tile'] = False
+    with caplog.at_level(logging.CRITICAL), pytest.raises(SystemExit):
+        apply_cli_overrides(cfg, ['tile=big'], None, logger)
+    assert 'wrong type' in caplog.text
 
 
 def test_section_key_is_rejected(cfg, caplog):
@@ -424,9 +445,9 @@ def _help(parser):
 def test_default_sentence_is_generated_from_the_registered_path():
     parser = argparse.ArgumentParser()
     paths = {}
-    add_cfg_arg(parser, '--thing', cfg='extraction.sahi.enable', paths=paths, help='Do the thing.')
-    assert 'Defaults to cfg -> extraction -> sahi -> enable.' in _help(parser)
-    assert paths['thing'].path == 'extraction.sahi.enable'
+    add_cfg_arg(parser, '--thing', cfg='extraction.dimension_estimation.gsd', paths=paths, help='Do the thing.')
+    assert 'Defaults to cfg -> extraction -> dimension_estimation -> gsd.' in _help(parser)
+    assert paths['thing'].path == 'extraction.dimension_estimation.gsd'
 
 
 def test_default_note_is_appended():

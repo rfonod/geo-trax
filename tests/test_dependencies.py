@@ -22,9 +22,7 @@ IMPORT_TO_DISTRIBUTION = {
 }
 """Top-level import names whose distribution name differs from the import name."""
 
-OPTIONAL_IMPORTS = {
-    'sahi': 'sahi',
-}
+OPTIONAL_IMPORTS = {}
 """Imports that may come from an extra instead of the core dependencies (import name -> extra)."""
 
 

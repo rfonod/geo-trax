@@ -1,63 +1,99 @@
-# SAHI inference
+# Tiled inference
 
-[SAHI](https://github.com/obss/sahi) (Slicing Aided Hyper Inference) runs the detector on overlapping slices of each frame instead of on the whole frame, then merges the detections before tracking. It raises recall for vehicles near the detection floor, such as footage from higher altitudes or sub-4K sensors, at a cost that grows with the number of slices: on 4K footage the default slices form a 3 × 3 grid, so each frame takes nine slice passes plus one full-frame pass, roughly 10× the plain detection cost (see [Slice grid](#slice-grid) for a cheaper 2 × 2 setup).
+Tiled inference runs the detector on overlapping windows of each frame instead of on the whole frame, then merges the windows' detections before the per-class thresholds and the tracker see them. It recovers vehicles that are too small in the whole frame, such as 4K footage taken from higher than the model was trained for, at a cost that grows with the number of windows: nine windows per frame take about nine times as long to detect.
 
-## Setup
+geo-trax uses the [native tiling of Ultralytics](https://docs.ultralytics.com/guides/high-resolution-tiling/), so tiling needs no extra package and works with every model, tracker and setting that whole-frame detection works with. It replaced the optional [SAHI](https://github.com/obss/sahi) sliced inference in v1.7.0; see [Moving from SAHI](#moving-from-sahi).
 
-SAHI is an optional extra:
+## Usage
 
-```bash
-python -m pip install 'geo-trax[sahi]'      # from PyPI
-python -m pip install -e '.[sahi]'          # from a source checkout
-```
-
-Then enable it for one run, on `extract` or `batch`:
+Turn it on for one run, on `extract` or `batch`, by giving the window size in source pixels (height, then width):
 
 ```bash
-geotrax extract video.mp4 --sahi
-geotrax batch path/to/PROCESSED/ --sahi --no-geo
+geotrax extract video.mp4 --tile 1080 1920     # 4K from about 300 m
+geotrax batch path/to/PROCESSED/ --tile 1080 1920 --no-geo
 ```
 
-or permanently with [`extraction.sahi.enable: true`](../reference/config/extraction.md#extraction.sahi.enable) in a copied config. If the extra is missing, the run stops at once with the install command for your setup and the flag that turns SAHI off. The tracks file has the same format either way.
+or permanently with [`ultralytics.tile`](../reference/config/ultralytics.md#ultralytics.tile) in a copied config. `--tile 1280` gives square windows, a bare `--tile` windows of `ultralytics.imgsz`, and `--no-tile` turns tiling off again. The tracks file has the same format either way.
 
-## Why slicing helps
+## When tiling helps
 
-The detector resizes its input to `ultralytics.imgsz` (1920 by default). A full 4K frame is therefore shrunk by half before detection, while a 1920 × 1080 slice (the default) is processed at its native resolution. Each vehicle is seen at twice the size, which is what recovers the small ones. In SAHI mode `imgsz` applies to each slice, so slices larger than `imgsz` are shrunk again and lose part of the benefit.
+The detector resizes whatever it is given, a whole frame or a window, to `ultralytics.imgsz` (1920 by default), and it detects best when vehicles then have the size they had in its training data. The default model was trained on 4K footage from 140 to 150 m resized to 1920 px, where one input pixel covers about 0.11 m of ground, so a 1920 px input covers about 210 m. That gives a rule for the default model: **use windows about 210 m of ground wide**, that is, `imgsz` × 0.11 m ÷ the footage's GSD in metres per pixel.
 
-## Slice grid
+| Footage | GSD | Frame width on the ground | Window for the default model |
+|---|---|---|---|
+| 4K, 140 to 150 m | 0.055 m/px | 210 m | no tiling: the whole frame is the window |
+| 4K, about 300 m | 0.11 m/px | 420 m | `--tile 1080 1920` (3 × 3 windows) |
+| 4K, about 220 m | 0.08 m/px | 310 m | `--tile 1440 2560` (2 × 2 windows) |
 
-SAHI steps across the frame by the slice size minus the overlap and adds slices until the frame is covered, shifting the last one back to the frame edge. With the default 1920 × 1080 slices and 20% overlap, two slices span only 3456 of the 3840 px of a 4K frame (and 1944 of its 2160 px), so a third column and row are added, each contributing just 384 px (216 px) of new area. Number of passes per 4K frame, including the full-frame pass:
+Tiling pays off when the whole frame has to be shrunk to fit `imgsz` and the vehicles end up smaller than the model knows them; each window keeps the source pixels that shrinking throws away. It is not a general improvement. With windows smaller than the rule gives, vehicles reach the detector *larger* than in training, and the model grows less sure of the smallest ones. Windows smaller than `imgsz` are enlarged to it, which adds no detail the footage does not have. For another model, use the ground width of its own training inputs.
 
-| Slices | Overlap | Grid | Passes per frame | Slice vs. `imgsz` 1920 |
+Measured on 102 frames from six of the sample videos (4K, 140 to 150 m), against the whole-frame detections at full resolution:
+
+| Footage | Mode | Cars | Buses | Trucks | Motorcycles |
+|---|---|---|---|---|---|
+| as recorded (the model's own scale) | `--tile 1080 1920` | 8018 of 8027 | 413 of 413 | 360 of 360 | 227 of 246 |
+| 4K mosaics of frames shrunk by half (vehicles as from about 290 m) | whole frame | 98% | 100% | 97% | 36% |
+| | `--tile 1080 1920` | 99% | 100% | 100% | 93% |
+
+On footage at the model's own scale, the 1080 × 1920 windows show vehicles at twice their trained size: no bus or truck was lost, but 19 motorcycles fell below `conf` 0.25 (most kept a box at 0.01 to 0.25). On footage with vehicles half that size, the same windows bring motorcycle recall from 36% back to 93%.
+
+## Window grid
+
+Ultralytics steps across the frame by the window size times `1 - tile_overlap` and aligns the last row and column with the frame edge. Number of windows per 4K frame (3840 × 2160):
+
+| Window (h × w) | `tile_overlap` | Grid | Windows | Smallest overlap (rows / columns) |
 |---|---|---|---|---|
-| 1920 × 1080 (default) | 0.2 | 3 × 3 | 10 | native resolution |
-| 2160 × 1215 | 0.2 | 2 × 2 | 5 | shrunk to 89% |
-| 1920 × 1080 | 0.0 | 2 × 2 | 5 | native resolution |
+| 1080 × 1920 | 0.5 (geo-trax default) | 3 × 3 | 9 | 540 / 960 px |
+| 1080 × 1920 | 0.2 (Ultralytics default) | 3 × 3 | 9 | 216 / 384 px |
+| 1440 × 2560 | 0.5 or 0.2 | 2 × 2 | 4 | 720 / 1280 px |
+| 1215 × 2160 | 0.5 | 3 × 3 | 9 | 607 / 1080 px |
+| 1215 × 2160 | 0.2 | 2 × 2 | 4 | 270 / 480 px |
 
-For 4K footage, the 2 × 2 grid with 2160 × 1215 slices is the better trade-off: it keeps a 480 × 270 px overlap between neighboring slices at half the cost, and each vehicle is still seen at 1.78× its full-frame size instead of 2×:
+Because the last window is aligned with the frame edge, the actual overlap is often larger than `tile_overlap`, and a larger value often adds no windows. When it does, as for 1215 × 2160 windows, lower it.
 
-```bash
-geotrax extract video.mp4 --sahi --set sahi.slice_width=2160 --set sahi.slice_height=1215
-```
+## Large vehicles and the overlap
 
-Zero overlap also gives four slices at native resolution, but vehicles on the two center seams are then cut in half, and only the full-frame pass can recover them.
+Tiling has no extra whole-frame pass (SAHI had one, `perform_standard_pred`), so a vehicle is detected whole only if some window contains it whole. A vehicle no longer than the smallest overlap always is. Windows sized by the rule above overlap by at least 0.2 × 119 m ≈ 24 m of ground even at Ultralytics' 0.2, longer than any bus. geo-trax ships `tile_overlap: 0.5` as a margin for windows smaller than the rule gives, since it adds no windows to the 1080 × 1920 grid on 4K.
 
-## Settings
+On 26 of the sample videos (every fifth frame, 570,000 whole-frame boxes at 140 to 150 m, where buses and trucks reach about 270 px), no box crossed a seam of 1080 × 1920 windows so that no window held it whole, at 0.2 or at 0.5. With 640 px windows, 0.2 cut 621 bus and 62 truck boxes, and 0.5 none.
 
-All slicing and merging settings are config-only keys in [`extraction.sahi`](../reference/config/extraction.md#extractionsahi); set them in a copied config or for one run with `--set`, e.g. `--set sahi.slice_width=1280`.
+When windows overlap, Ultralytics drops a box cut by a window edge if another window sees the same vehicle away from its edges, and keeps a cut box that no whole detection covers by more than half, so that a vehicle seen only in pieces is not lost. It does not join pieces: for vehicles longer than the overlap, raise `tile_overlap` or the window size. On 4K footage, `--set tile_overlap=0.6` gives a 4 × 4 grid of 1080 × 1920 windows (16 instead of 9) that overlap by at least 648 / 1152 px.
 
-| Key | Effect |
+## Merging
+
+The detections of all windows are merged by non-maximum suppression with `ultralytics.iou`, `agnostic_nms` and `max_det`, the same settings as whole-frame detection: of two overlapping boxes, the more confident one is kept as predicted. SAHI's default merge (`GREEDYNMM` on intersection over the smaller box) instead replaced overlapping boxes by their union, which joined pieces of one vehicle but also enlarged boxes that were offset by a few pixels: on the frames above, SAHI's boxes had 2 to 3% more area than the whole-frame boxes of the same vehicles (median), tiled boxes 0 to 2% less. The kept box matters in geo-trax: its size feeds the vehicle [dimension estimates](extract.md), and its center the trajectory.
+
+## Speed
+
+On an Apple M5 Pro GPU (`mps`), detection alone on a 4K frame took 0.035 s for the whole frame, 0.30 s for nine 1080 × 1920 windows, and 0.40 s for the SAHI mode it replaces. `ultralytics.batch` sets how many windows are inferred together; the configs ship `batch: 8` (it is also a training setting), so nine windows take two passes. `--set batch=9` made no difference on that GPU; it may on a CUDA GPU with memory to spare.
+
+With `ultralytics.device` left empty, detection runs on a CUDA GPU when there is one, otherwise on Apple's GPU (`mps`) when there is one, and otherwise on the CPU. Ultralytics itself never picks `mps`; geo-trax does so since v1.7.0, because on the CPU nine windows took over 4 s per 4K frame. Set `--set ultralytics.device=cpu` to keep detection on the CPU.
+
+## Everything else works as without tiling
+
+Tiling runs inside the Ultralytics predictor, before the per-class thresholds of [`extraction.class_conf`](../reference/config/extraction.md#extraction.class_conf) and the tracker, so every tracker (including `tracktrack`), ReID with `model: auto`, RT-DETR models, `classes`, `conf` and multi-GPU `device` lists work as they do on whole frames.
+
+## Moving from SAHI
+
+geo-trax 1.7.0 still reads the old settings and maps them, with a warning, until v2.0.0:
+
+| Before 1.7.0 | Now |
 |---|---|
-| `slice_height`, `slice_width` | Slice size in pixels. Smaller slices magnify more and cost more passes per frame. |
-| `overlap_height_ratio`, `overlap_width_ratio` | Overlap between neighboring slices, so a vehicle cut by one slice border appears whole in the next slice. |
-| `perform_standard_pred` | Also runs one full-frame pass, which keeps large vehicles (buses, trucks) that no single slice contains. |
-| `postprocess_type`, `postprocess_match_metric`, `postprocess_match_threshold` | How overlapping detections from different slices are merged into one. |
-| `class_agnostic` | Merge overlapping detections across classes, the SAHI counterpart of `ultralytics.agnostic_nms`. |
+| `--sahi` / `--no-sahi` | `--tile H W` / `--no-tile` (`--sahi` still works and means `--tile 1080 1920`) |
+| `extraction.sahi.enable: true` | `ultralytics.tile: [1080, 1920]` |
+| `slice_height`, `slice_width` | `ultralytics.tile: [h, w]` |
+| `overlap_height_ratio`, `overlap_width_ratio` | `ultralytics.tile_overlap` (one fraction for both) |
+| `perform_standard_pred` | none; keep vehicles whole with the overlap instead |
+| `postprocess_type`, `postprocess_match_metric`, `postprocess_match_threshold` | none; NMS with `ultralytics.iou` |
+| `class_agnostic` | `ultralytics.agnostic_nms` |
+| the `sahi` install extra | not needed |
 
-Of the [`ultralytics`](../reference/config/ultralytics.md) keys, SAHI mode honors `conf`, `device`, `imgsz` (per slice) and `classes`, as well as the per-class thresholds in [`extraction.class_conf`](../reference/config/extraction.md#extraction.class_conf). The NMS-related keys (`iou`, `max_det`, `agnostic_nms` and the like) are replaced by the merge settings above.
+An old config's `extraction.sahi` block becomes `tile: [slice_height, slice_width]` when it was enabled. Its overlap is carried over only if it had turned the whole-frame pass off, since with that pass on, which was the default, the pass was what kept large vehicles whole. Delete the block once the config is updated.
+
+Detections differ from those of SAHI mode. SAHI's whole-frame pass also kept every vehicle the model finds at its trained scale, so with the default model on footage from 140 to 150 m it looked harmless; tiling without that pass loses some motorcycles there (see [When tiling helps](#when-tiling-helps)). If SAHI was on for such footage, turn tiling off; if it was on for footage from higher up, size the windows by the rule above.
 
 ## Limitations
 
-- YOLO models only; RT-DETR models are not supported.
-- In SAHI mode the detections are fed to a tracker that geo-trax creates itself rather than to a live Ultralytics predictor. The `tracktrack` tracker and the ReID setting `model: auto` both need that predictor, so they are rejected at startup.
-- The cost grows with the number of slices: halving both slice dimensions roughly quadruples the passes per frame.
+- The cost grows with the number of windows: halving both window dimensions roughly quadruples it.
+- Windows smaller than the model's training scale make small vehicles look larger than the model knows them and can lower their confidence.
+- Each window sees only its part of the frame. That rarely matters for bird's-eye view vehicles, which are small relative to a window, but it is why vehicles longer than the overlap can be split.

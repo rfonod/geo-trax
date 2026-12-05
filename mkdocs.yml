@@ -119,7 +119,7 @@ nav:
       - Topics:
           - Detection and tracking: guides/detection-tracking.md
           - Feature detectors: guides/feature-detectors.md
-          - SAHI inference: guides/sahi.md
+          - Tiled inference: guides/tiling.md
           - GPU acceleration: guides/gpu.md
   - Config reference:
       - reference/config/index.md

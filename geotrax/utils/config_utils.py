@@ -368,6 +368,7 @@ def load_config(cfg_filepath: str | Path, logger: logging.Logger,
         )
         sys.exit(1)
 
+    _migrate_legacy_sahi(kwargs, resolved_filepath, args, logger)
     filled = _fill_from_defaults(kwargs, _bundled_defaults())
     if filled and resolved_filepath not in _completed_configs_reported:
         _completed_configs_reported.add(resolved_filepath)
@@ -450,6 +451,85 @@ def _bundled_defaults() -> dict:
 
 _completed_configs_reported = set()  # config files whose filled-in keys were already logged in this process
 
+# The 'extraction.sahi' block that geo-trax v1.3.0-v1.6.x shipped, with its defaults. v1.7.0 replaced
+# SAHI with Ultralytics' native tiling ('ultralytics.tile' / 'tile_overlap'); _migrate_legacy_sahi
+# still reads the block (and the hidden --sahi flag) until v2.0.0.
+_LEGACY_SAHI_DEFAULTS = {
+    'enable': False, 'slice_height': 1080, 'slice_width': 1920, 'overlap_height_ratio': 0.2,
+    'overlap_width_ratio': 0.2, 'perform_standard_pred': True, 'postprocess_type': 'GREEDYNMM',
+    'postprocess_match_metric': 'IOS', 'postprocess_match_threshold': 0.5, 'class_agnostic': True,
+}
+_legacy_sahi_reported = set()  # (config file, --sahi) pairs whose SAHI migration was already reported
+
+
+def _migrate_legacy_sahi(cfg: dict, cfg_path: Path, args: argparse.Namespace | None,
+                         logger: logging.Logger) -> None:
+    """Map a pre-v1.7.0 `extraction.sahi` block and the `--sahi`/`--no-sahi` flags onto `ultralytics.tile`.
+
+    The block is removed from *cfg* in every case, so nothing downstream (the run metadata, `--set`)
+    sees a section that no longer has an effect. When SAHI was enabled, by the block's `enable` or
+    by `--sahi` (which takes precedence, as any flag does), the slice size becomes the tile window,
+    unless the file already sets `ultralytics.tile`; `--no-sahi` turns tiling off, like `--no-tile`.
+    A null or missing `ultralytics` block is replaced by an empty one, which the default fill
+    completes. The slice overlap carries over to `tile_overlap` only when the block switched off SAHI's extra full-frame pass
+    (`perform_standard_pred: false`): with that pass on, which is the default, the full frame is what
+    caught vehicles longer than the overlap, so the shipped `tile_overlap`, chosen to keep such
+    vehicles whole without it, is kept instead. SAHI's merge settings have no equivalent; the windows
+    are merged by NMS with `ultralytics.iou`, `agnostic_nms` and `max_det`. One warning per config
+    file and flag says what was mapped and what was dropped.
+
+    Raises:
+        SystemExit: `--sahi`/`--no-sahi` and `--tile`/`--no-tile` were both given.
+    """
+    flag = getattr(args, 'sahi', None) if args is not None else None
+    extraction = cfg.get('extraction')
+    block = extraction.pop('sahi', None) if isinstance(extraction, dict) and 'sahi' in extraction else None
+    if block is None and flag is None:
+        return
+    if flag is not None and 'tile' in getattr(args, '_cli_provided', ()):
+        logger.critical("--sahi/--no-sahi and --tile/--no-tile were both given; drop the deprecated --sahi/--no-sahi.")
+        sys.exit(1)
+
+    legacy = {**_LEGACY_SAHI_DEFAULTS, **(block if isinstance(block, dict) else {})}
+    enable = bool(legacy['enable']) if flag is None else flag
+    if not isinstance(cfg.get('ultralytics'), dict):
+        cfg['ultralytics'] = {}
+    ultra = cfg['ultralytics']
+    source = f"configuration file '{cfg_path}'"
+    notes = []
+    if block is not None:
+        notes.append(f"{source} has the 'extraction.sahi' block of geo-trax < 1.7.0")
+    if flag is not None:
+        notes.append(f"--{'' if flag else 'no-'}sahi is deprecated; use --{'tile H W' if flag else 'no-tile'}")
+    if flag is False and ultra.get('tile') not in (None, False):
+        ultra['tile'] = False
+        notes.append('tiling is turned off, as --no-tile would')
+    elif not enable:
+        notes.append('SAHI was disabled, so nothing is mapped')
+    elif 'tile' in ultra and ultra['tile'] not in (None, False):
+        notes.append(f"'ultralytics.tile' is already set ({ultra['tile']}) and is used as is")
+    else:
+        h, w = legacy['slice_height'], legacy['slice_width']
+        ultra['tile'] = h if h == w else [h, w]
+        mapped = f"mapped to ultralytics.tile = {ultra['tile']}"
+        explicit = isinstance(block, dict) and {'overlap_height_ratio', 'overlap_width_ratio'} & set(block)
+        if not legacy['perform_standard_pred'] and explicit and 'tile_overlap' not in ultra:
+            ultra['tile_overlap'] = max(legacy['overlap_height_ratio'], legacy['overlap_width_ratio'])
+            mapped += f", tile_overlap = {ultra['tile_overlap']}"
+        notes.append(mapped + "; SAHI's full-frame pass and merge settings have no equivalent (windows are "
+                     "merged by NMS with ultralytics.iou, agnostic_nms and max_det)")
+
+    report_key = (str(cfg_path), flag)
+    if report_key not in _legacy_sahi_reported:
+        _legacy_sahi_reported.add(report_key)
+        logger.warning(
+            "SAHI sliced inference was replaced by Ultralytics native tiling in geo-trax v1.7.0 and its settings "
+            f"stop being read in v2.0.0: {'; '.join(notes)}. "
+            + ("Delete the block; " if block is not None else '')
+            + "set the window with --tile H W or cfg -> ultralytics -> tile, the overlap with "
+            "cfg -> ultralytics -> tile_overlap."
+        )
+
 # 'ultralytics:' keys that earlier geo-trax configs shipped and Ultralytics has since removed, with the
 # release that removed them; load_config_all drops them before they reach model.track().
 _OBSOLETE_ULTRALYTICS_KEYS = {
@@ -464,6 +544,13 @@ _NULLABLE_PATHS = frozenset({
     'ultralytics.line_width',                 # null = Ultralytics scales the line width to the image
     'ultralytics.workspace',                  # null = TensorRT allocates the workspace itself
 })
+
+
+# Keys whose documented type is a union, so --set must accept each listed form whatever form
+# default.yaml ships (`tile: false` takes `--set tile='[1080, 1920]'`); see _coerce_override_value.
+_UNION_TYPED_PATHS = {
+    'ultralytics.tile': (bool, int, list),  # false, true (window = imgsz), a square size, or [h, w]
+}
 
 
 def _fill_from_defaults(cfg: dict, defaults: dict, prefix: str = '') -> list[str]:
@@ -486,24 +573,6 @@ def _fill_from_defaults(cfg: dict, defaults: dict, prefix: str = '') -> list[str
         elif isinstance(default, dict) and isinstance(cfg[actual], dict):
             added.extend(_fill_from_defaults(cfg[actual], default, f'{path}.'))
     return added
-
-
-def merge_bundled_defaults(section: dict | None, path: str) -> dict:
-    """Fill the keys missing from a config block with the values from the bundled `default.yaml`.
-
-    [`load_config`][geotrax.utils.config_utils.load_config] already fills every missing key this
-    way; this function gives the same fallback to a block read from a config dict that did not come
-    from it, such as `extraction.sahi`, which is read as a whole.
-
-    Args:
-        section: The block from the loaded config, possibly `None`.
-        path: Dotted path of the block, e.g. `'extraction.sahi'`.
-
-    Returns:
-        A new dict with the bundled defaults overlaid by `section`.
-    """
-    defaults = _get_by_path(_bundled_defaults(), path, default={}) or {}
-    return {**defaults, **(section or {})}
 
 
 def _set_by_path(cfg: dict, path: str, value: Any) -> None:
@@ -690,6 +759,9 @@ def _resolve_override_key(key: str, leaf_paths: list, cfg: dict, logger: logging
                         if p not in suggestions]
         suggestions += [p for p in leaf_paths if p.split('.')[-1].startswith(segments[-1]) and p not in suggestions]
         hint = ('\n  Did you mean:\n    ' + '\n    '.join(suggestions[:5])) if suggestions else ''
+        if 'sahi' in segments:
+            hint += ("\n  SAHI sliced inference was replaced by Ultralytics native tiling in geo-trax v1.7.0: "
+                     "use --tile H W (cfg -> ultralytics -> tile) and --set tile_overlap=<fraction>.")
         logger.critical(f"Unknown --set key '{key}'.{hint}")
         sys.exit(1)
 
@@ -726,6 +798,10 @@ def _coerce_override_value(path: str, value: Any, current: Any, raw_value: str, 
         sys.exit(1)
 
     is_bool, is_number = isinstance(value, bool), isinstance(value, (int, float)) and not isinstance(value, bool)
+
+    union = _UNION_TYPED_PATHS.get(path)
+    if union is not None and any(isinstance(value, t) and (t is bool or not is_bool) for t in union):
+        return value
 
     if isinstance(current, bool):
         if is_bool:

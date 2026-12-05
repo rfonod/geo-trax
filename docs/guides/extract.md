@@ -20,8 +20,8 @@ geotrax extract path/to/video.mp4 -cn 0=vehicle 1=bus 2=truck 3=bike
 # Fill per-track detection gaps with linear interpolation
 geotrax extract path/to/video.mp4 --interpolate
 
-# Sliced inference for small objects (needs the sahi extra)
-geotrax extract path/to/video.mp4 --sahi
+# Tiled inference for 4K footage from about 300 m: 1080 x 1920 windows (3 x 3)
+geotrax extract path/to/video.mp4 --tile 1080 1920
 ```
 
 ## What controls what

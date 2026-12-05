@@ -480,7 +480,8 @@ def render_parser(parser: argparse.ArgumentParser, cfg_paths: dict, level: int) 
         lines += [md(parser.description), '']
     subcommands = []
     for group in parser._action_groups:
-        actions = [a for a in group._group_actions if not isinstance(a, argparse._HelpAction)]
+        actions = [a for a in group._group_actions
+                   if not isinstance(a, argparse._HelpAction) and a.help != argparse.SUPPRESS]
         subcommands += [a for a in actions if isinstance(a, argparse._SubParsersAction)]
         actions = [a for a in actions if not isinstance(a, argparse._SubParsersAction)]
         if not actions:

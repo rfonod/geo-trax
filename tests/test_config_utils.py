@@ -16,7 +16,6 @@ from geotrax.utils.config_utils import (
     _OBSOLETE_ULTRALYTICS_KEYS,
     apply_cli_overrides,
     backfill_args_from_config,
-    merge_bundled_defaults,
     load_class_names_from_model,
     load_config,
     load_config_all,
@@ -128,17 +127,12 @@ def test_presets_share_default_key_structure(preset):
 
 
 @pytest.mark.parametrize('preset', ['default', 'confident', 'lenient', 'stable'])
-def test_presets_expose_sahi_block(preset):
-    """Every preset carries the full SAHI sub-block in extraction, disabled by default."""
-    sahi = load_config(preset, logger)['extraction']['sahi']
-    assert sahi['enable'] is False
-    assert sahi['slice_height'] == 1080
-    assert sahi['slice_width'] == 1920
-    assert set(sahi) == {
-        'enable', 'slice_height', 'slice_width', 'overlap_height_ratio', 'overlap_width_ratio',
-        'perform_standard_pred', 'postprocess_type', 'postprocess_match_metric',
-        'postprocess_match_threshold', 'class_agnostic',
-    }
+def test_presets_ship_tiling_off_and_no_sahi_block(preset):
+    """Tiling is opt-in; the SAHI block it replaced in v1.7.0 is gone from every preset."""
+    cfg = load_config(preset, logger)
+    assert cfg['ultralytics']['tile'] is False
+    assert cfg['ultralytics']['tile_overlap'] == 0.5
+    assert 'sahi' not in cfg['extraction']
 
 
 @pytest.mark.parametrize(
@@ -316,19 +310,94 @@ def test_resolve_config_path_tolerates_an_empty_name(given):
     assert resolve_config_path(given) == Path(given)
 
 
-# --- bundled-default merge for config-only blocks -----------------------------
+# --- the pre-v1.7.0 SAHI block and --sahi flag ---------------------------------
 
-def test_merge_bundled_defaults_fills_a_missing_block():
-    """A config predating extraction.sahi must still reach the SAHI stage fully populated."""
-    merged = merge_bundled_defaults({'enable': True}, 'extraction.sahi')
-    assert merged['enable'] is True
-    assert merged['slice_height'] == 1080
-    assert 'postprocess_match_threshold' in merged
+_OLD_SAHI_BLOCK = """extraction:
+  sahi:
+    enable: {enable}
+    slice_height: 1080
+    slice_width: 1920
+    overlap_height_ratio: 0.2
+    overlap_width_ratio: 0.25
+    perform_standard_pred: {standard}
+    postprocess_type: GREEDYNMM
+    postprocess_match_metric: IOS
+    postprocess_match_threshold: 0.5
+    class_agnostic: true
+"""
 
 
-def test_merge_bundled_defaults_keeps_user_values():
-    merged = merge_bundled_defaults({'slice_height': 640}, 'extraction.sahi')
-    assert merged['slice_height'] == 640
+def _old_copy(tmp_path, enable=True, standard='true', extra=''):
+    cfg_file = tmp_path / 'old_copy.yaml'
+    cfg_file.write_text(_OLD_SAHI_BLOCK.format(enable=str(enable).lower(), standard=standard) + extra)
+    return cfg_file
+
+
+def test_an_enabled_sahi_block_becomes_tiling_with_one_warning(tmp_path, caplog):
+    cfg_file = _old_copy(tmp_path)
+    with caplog.at_level(logging.WARNING, logger=logger.name):
+        first = load_config(cfg_file, logger)
+        second = load_config(cfg_file, logger)
+    for cfg in (first, second):
+        assert 'sahi' not in cfg['extraction']
+        assert cfg['ultralytics']['tile'] == [1080, 1920]
+        assert cfg['ultralytics']['tile_overlap'] == 0.5  # the full-frame pass was on: keep the shipped overlap
+    warnings = [r for r in caplog.records if 'SAHI' in r.getMessage()]
+    assert len(warnings) == 1
+    assert 'ultralytics.tile = [1080, 1920]' in warnings[0].getMessage()
+
+
+def test_a_sahi_block_without_the_full_frame_pass_keeps_its_overlap(tmp_path):
+    cfg = load_config(_old_copy(tmp_path, standard='false'), logger)
+    assert cfg['ultralytics']['tile_overlap'] == 0.25  # the larger of the two ratios
+
+
+def test_a_disabled_sahi_block_is_dropped_with_a_warning(tmp_path, caplog):
+    with caplog.at_level(logging.WARNING, logger=logger.name):
+        cfg = load_config(_old_copy(tmp_path, enable=False), logger)
+    assert 'sahi' not in cfg['extraction']
+    assert cfg['ultralytics']['tile'] is False
+    assert any('Delete the block' in r.getMessage() for r in caplog.records)
+
+
+def test_an_explicit_ultralytics_tile_wins_over_the_sahi_slices(tmp_path):
+    cfg = load_config(_old_copy(tmp_path, extra='ultralytics:\n  tile: 640\n'), logger)
+    assert cfg['ultralytics']['tile'] == 640
+
+
+def test_the_deprecated_sahi_flag_overrides_the_block(tmp_path):
+    args = argparse.Namespace(cfg=str(tmp_path), set=None, sahi=True, _cli_provided=frozenset())
+    assert load_config(_old_copy(tmp_path, enable=False), logger, args)['ultralytics']['tile'] == [1080, 1920]
+    args.sahi = False
+    assert load_config(_old_copy(tmp_path, enable=True), logger, args)['ultralytics']['tile'] is False
+
+
+def test_the_deprecated_sahi_flag_works_without_a_block(tmp_path, caplog):
+    args = argparse.Namespace(set=None, sahi=True, _cli_provided=frozenset())
+    with caplog.at_level(logging.WARNING, logger=logger.name):
+        cfg = load_config('default', logger, args)
+    assert cfg['ultralytics']['tile'] == [1080, 1920]
+    assert any('--sahi is deprecated' in r.getMessage() for r in caplog.records)
+
+
+def test_a_sahi_block_next_to_an_empty_ultralytics_block_is_migrated(tmp_path):
+    """A partial config may leave `ultralytics:` empty (null); the default fill completes it."""
+    cfg = load_config(_old_copy(tmp_path, extra='ultralytics:\n'), logger)
+    assert cfg['ultralytics']['tile'] == [1080, 1920]
+    assert cfg['ultralytics']['conf'] == load_config('default', logger)['ultralytics']['conf']
+
+
+def test_the_deprecated_no_sahi_flag_turns_tiling_off_like_no_tile(tmp_path):
+    cfg_file = tmp_path / 'tiled.yaml'
+    cfg_file.write_text('ultralytics:\n  tile: [1080, 1920]\n')
+    args = argparse.Namespace(set=None, sahi=False, _cli_provided=frozenset())
+    assert load_config(cfg_file, logger, args)['ultralytics']['tile'] is False
+
+
+def test_the_sahi_and_tile_flags_together_are_an_error(tmp_path):
+    args = argparse.Namespace(set=None, sahi=True, tile=640, _cli_provided=frozenset({'tile'}))
+    with pytest.raises(SystemExit):
+        load_config('default', logger, args)
 
 
 # --- pinned dests --------------------------------------------------------------

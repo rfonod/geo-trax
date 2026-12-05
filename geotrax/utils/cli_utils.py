@@ -16,7 +16,7 @@ DEFAULT_CFG = 'geotrax/cfg/default.yaml'
 class CfgArg(NamedTuple):
     """How one CLI argument maps onto a key in the pipeline config.
 
-    ``path``     dotted config path, e.g. 'ultralytics.conf' or 'extraction.sahi.enable'.
+    ``path``     dotted config path, e.g. 'ultralytics.conf' or 'extraction.interpolate'.
     ``invert``   the argument holds the negation of the config value (--no-master vs use_master).
     ``no_sync``  record the mapping but reconcile neither direction. For --model and
                  --class-names, whose CLI form is not the config form (ID=NAME tokens against a

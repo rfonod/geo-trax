@@ -10,8 +10,6 @@ Loading the pipeline config and applying command-line overrides to it, plus reso
 
 ::: geotrax.utils.config_utils.resolve_config_path
 
-::: geotrax.utils.config_utils.merge_bundled_defaults
-
 ## Overrides
 
 ::: geotrax.utils.config_utils.apply_cli_overrides

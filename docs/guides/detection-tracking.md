@@ -4,7 +4,7 @@
 
 ## Detection model
 
-The default model is geo-trax's YOLOv8s, trained on bird's-eye view footage taken from 140 to 150 m in 4K. It downloads from [Hugging Face](https://huggingface.co/rfonod/geo-trax) on first use and is cached by `huggingface_hub` (`~/.cache/huggingface/hub` by default; set `HF_HOME` or `HF_HUB_CACHE` to move it). Its test results are [below](#detection-performance), and its training data is described on the model card. At other altitudes or resolutions vehicles appear at other sizes; if small ones are missed, try [SAHI](sahi.md) or a model trained on your footage.
+The default model is geo-trax's YOLOv8s, trained on bird's-eye view footage taken from 140 to 150 m in 4K. It downloads from [Hugging Face](https://huggingface.co/rfonod/geo-trax) on first use and is cached by `huggingface_hub` (`~/.cache/huggingface/hub` by default; set `HF_HOME` or `HF_HUB_CACHE` to move it). Its test results are [below](#detection-performance), and its training data is described on the model card. At other altitudes or resolutions vehicles appear at other sizes; if small ones are missed, try [tiled inference](tiling.md) or a model trained on your footage.
 
 Any Ultralytics-compatible model can replace it, via `--model` or [`extraction.model`](../reference/config/extraction.md#extraction.model):
 
@@ -89,7 +89,7 @@ Each tracker has its own parameter block in [`tracker`](../reference/config/trac
 - **`track_buffer`** is how many frames a lost track survives. It also caps `--interpolate`: gaps longer than the active tracker's `track_buffer` are left unfilled.
 - **ReID** (`with_reid: true`) adds an appearance model for re-identifying vehicles after occlusions, at a compute cost. With `model: auto` it uses features derived from the detector where they are available.
 - **GMC** with `gmc_method: sparseOptFlow` (BoT-SORT and TrackTrack) needs OpenCV's `video` module. Stock OpenCV wheels have it; for a custom CUDA build of OpenCV, see [GPU acceleration](gpu.md#1-build-opencv-with-cuda).
-- **SAHI** mode rejects `tracktrack` and ReID with `model: auto`, which both need a live Ultralytics predictor; see [SAHI](sahi.md#limitations).
+- **Tiled inference** (`--tile`) works with every tracker and ReID setting, since the windows are merged before the tracker sees the detections; see [Tiled inference](tiling.md).
 - **Short tracks** are dropped after tracking by [`extraction.min_track_length`](../reference/config/extraction.md#extraction.min_track_length).
 
 To compare trackers on your own footage, [`tools/compare_tracking.py`](https://github.com/rfonod/geo-trax/blob/main/tools/compare_tracking.py) in the source repository runs them side by side.
