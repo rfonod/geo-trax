@@ -85,6 +85,7 @@ dependencies = [
     "comet_ml>=3.40.0",
     "numpy>=1.26.4",
     "opencv-python>=4.10.0.84,<5.0",
+    "opencv-python-headless<5.0",  # comes with ultralytics[extra] and writes to the same cv2 folder, so it must stay on the same major version
     "pillow>=9.2.0",
     "pyyaml>=6.0",
     "scipy>=1.10.0",
