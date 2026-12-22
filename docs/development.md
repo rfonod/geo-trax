@@ -4,7 +4,7 @@ This page is for working on geo-trax itself: installing from a source checkout, 
 
 ## Install from source
 
-Geo-trax needs Python 3.11 to 3.13. Clone the repository (add `--depth 1` for the latest snapshot only), create an environment, and install in editable mode (`-e`), so code changes take effect without reinstalling:
+Geo-trax needs Python 3.11 to 3.14. Clone the repository (add `--depth 1` for the latest snapshot only), create an environment, and install in editable mode (`-e`), so code changes take effect without reinstalling:
 
 ```bash
 git clone https://github.com/rfonod/geo-trax.git
@@ -62,7 +62,7 @@ pytest -k class_conf                    # tests whose name matches an expression
 pytest -x -q                            # stop at the first failure, quieter output
 ```
 
-The suite is made of fast unit tests: it runs neither the detector nor the full pipeline, so it needs no GPU and no model download. A fixture sets `GEOTRAX_DISABLE_UPDATE_CHECK` and `STABILO_DISABLE_UPDATE_CHECK`, so no test reaches PyPI. CI runs it on Ubuntu (Python 3.11 and 3.13), macOS and Windows (Python 3.11).
+The suite is made of fast unit tests: it runs neither the detector nor the full pipeline, so it needs no GPU and no model download. A fixture sets `GEOTRAX_DISABLE_UPDATE_CHECK` and `STABILO_DISABLE_UPDATE_CHECK`, so no test reaches PyPI. CI runs it on Ubuntu (Python 3.11, 3.13 and 3.14), macOS and Windows (Python 3.11 and 3.14).
 
 For an end-to-end check, run the pipeline on the 5-second sample clip that ships with the repository; it takes a few minutes on a laptop CPU and writes to `data/results/`, which git ignores:
 
