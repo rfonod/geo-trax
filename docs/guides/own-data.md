@@ -7,7 +7,7 @@ Pixel-coordinate trajectories need nothing but the video: `geotrax batch video.m
 | Video names that start with a location ID | linking each video to the files below | [Location IDs](#location-ids) |
 | An orthophoto per location, with its georeferencing | georeferencing | [Orthophotos](#orthophotos) |
 | A master frame per location, or `--no-master` | georeferencing | [Master frames](#master-frames) |
-| Lane polygons per location | `Road_Section`, `Lane_Number`, `--show-lanes` | [Lane segmentation](#lane-segmentation) |
+| Lane polygons per location | `Road_Section`, `Lane_Number`, `--show-lanes`; registration fitted to the road | [Lane segmentation](#lane-segmentation) |
 | A flight log per video | `Timestamp`, and `geotrax aggregate` | [Flight logs](#flight-logs) |
 | A local CRS for your region | correct local coordinates, speeds, accelerations and dimensions | [Settings to adapt](#settings-to-adapt) |
 
@@ -114,6 +114,8 @@ Section,Lane,tlx,tly,blx,bly,brx,bry,trx,try
 - `Section`: the road-section label written to `Road_Section`, any text.
 - `Lane`: the lane label written to `Lane_Number`.
 - `tlx` to `try`: the top-left, bottom-left, bottom-right and top-right corners of the lane, in pixels of `A.png`.
+
+The polygons also tell the georeferencing where the road is: the registrations are fitted to the features on it, which is more accurate than fitting to rooftops and trees as well ([Fitting to the road](georeference.md#fitting-to-the-road)). Trace the visible road surface, and cover the approaches your videos show. If the road has too few features for a reliable fit, all features are used, and the log says so.
 
 Each lane is one quadrilateral, so split a curved lane into several rows with the same `Section` and `Lane`. Points outside every polygon get no section or lane; avoid overlapping polygons, since a point inside two of them gets only one. Columns after the tenth are ignored. `--plot-segmentations` also needs an overlay image `segmentations/A.png`, which [`tools/viz_segmentations.py`](https://github.com/rfonod/geo-trax/blob/main/tools/viz_segmentations.py) draws from the CSV.
 

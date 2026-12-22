@@ -38,6 +38,22 @@ Homography estimation between two images through a [Stabilo](https://rfonod.gith
 
 ::: geotrax.utils.registration.REFITS_PER_RADIUS
 
+::: geotrax.utils.registration.MIN_ROAD_INLIERS
+
+::: geotrax.utils.registration.MIN_ROAD_HULL_SHARE
+
+::: geotrax.utils.registration.ROAD_REACH
+
+::: geotrax.utils.registration.MAX_BARE_ROAD_SHARE
+
+::: geotrax.utils.registration.ROAD_SAMPLES
+
+::: geotrax.utils.registration.MAX_ROAD_REFITS
+
+::: geotrax.utils.registration.SCORE_GRID
+
+::: geotrax.utils.registration.SCORE_CELL_MATCHES
+
 ## Settings
 
 ::: geotrax.utils.registration.DEFAULT_STABILIZER_KWARGS

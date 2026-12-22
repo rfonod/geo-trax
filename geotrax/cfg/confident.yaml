@@ -54,8 +54,8 @@ input:
   segmentation_folder: null  # Path to the lane-segmentation folder (.csv; overlay .png used only for plotting), optional; null = '<ortho_folder>/segmentations' — CLI: --segmentation-folder
 
 # --- Output destination & naming (CLI override for folder) ---
-# Controls where pipeline outputs are written and how they are named. Defaults reproduce the
-# historical 'results/' layout. 'folder' accepts a bare name (creates a sub-folder next to each
+# Controls where pipeline outputs are written and how they are named. By default, everything
+# goes to a 'results/' sub-folder. 'folder' accepts a bare name (creates a sub-folder next to each
 # input video) or an absolute path (shared across all inputs in a batch; not recommended when
 # video filenames are not unique — outputs from different videos with the same name will
 # overwrite each other). Each *_postfix is inserted between the video stem (the filename
@@ -210,21 +210,29 @@ georef:
     dedode_detector_weights: L-C4-v2      # DeDoDe detector weights; [L-upright, L-C4, L-SO2, L-C4-v2]
     dedode_descriptor_weights: B-upright  # DeDoDe descriptor weights; [B-upright, G-upright, B-C4, B-SO2, G-C4, G-SO2]
 
-  # Refinement of each registration over the whole frame (v1.8.0). MAGSAC++ keeps the largest consensus
-  # it finds, which can cover only part of the frame; guided matching then finds the correct matches
-  # elsewhere, and the homography is refitted over all of them. With enabled: false, georeferencing
-  # is exactly as before v1.8.0. See https://rfonod.github.io/geo-trax/guides/georeference/#registration-accuracy
+  # Refinement of each registration over the whole frame. MAGSAC++ keeps the largest consensus it finds,
+  # which can cover only part of the frame; guided matching then finds the correct matches elsewhere, and
+  # the homography is refitted over all of them. With enabled: false, the MAGSAC++ estimate is used as it
+  # is, without the road fit and the lens distortion below.
+  # With road_only the refit is repeated on the features on the road, the plane the vehicles drive on,
+  # where the location has a segmentation file. Benefit: rooftops and trees, which are displaced by their
+  # height, do not tilt the fit or hide lens distortion, mostly towards the frame edges. Risk: few
+  # road features, or features in only one part of the frame, say little about the rest. So the features
+  # beside a stretch of road without any are used too, and the fit to all features is kept if the road has
+  # too few, if they leave much of it uncovered, or if that fit agrees with them as well. See https://rfonod.github.io/geo-trax/guides/georeference/#registration-accuracy
   refinement:
     enabled: true              # Refit each registration (reference -> master, master -> orthophoto, or reference -> orthophoto) over guided matches; [true, false] — CLI: --geo-refine / --no-geo-refine
     search_radii_pct: [1.2, 0.5, 0.25]  # Guided-matching search radii, one refit per radius [% of the source frame's width, so any resolution]; 46, 19 and 10 px on a 3840-px (4K) frame; never below threshold_px; list of (0, inf)
     guided_ratio: 0.8          # Lowe ratio-test threshold among the keypoints within the search radius; (0.0, 1.0]
     threshold_px: null         # Inlier threshold of the refit [destination px]; null = matching -> ransac_epipolar_threshold; (0, inf) or null
+    road_only: true            # Fit once more to the features on the road (lane polygons of the segmentation file; without it, no effect); set false if the polygons do not follow the road surface; [true, false]
+    road_margin_m: 2.0         # road_only: widen the lane polygons by this much, to take in kerbs and edge markings [m]; [0, inf)
 
   # Radial lens distortion of the source camera, q_u = q (1 + k1 r^2 + k2 r^4), estimated with each
   # refined registration (the orthophoto, and the master frame once corrected, count as distortion-free)
   distortion:
     mode: auto                 # ['none' (plain homography), 'estimate' (always fit k1, k2), 'auto' (keep them only where they help)] — CLI: --geo-distortion
-    min_improvement: 0.03      # auto: keep the radial term only if it lowers the truncated residual score by at least this share; [0.0, 1.0)
+    min_improvement: 0.03      # auto: keep the radial term only if it lowers the truncated residual score, averaged over the frame, by at least this share (in the road_only fit: if it does not raise it); [0.0, 1.0)
     min_hull_share: 0.4        # auto: keep it only if its inliers span at least this share of the frame (convex hull), since distortion is pinned down at the edges; [0.0, 1.0]
 
   # Coverage check of each registration: where its inliers lie, and how far the tracks are from them

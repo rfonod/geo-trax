@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import cv2
 import numpy as np
+import pandas as pd
 import pytest
 
 from geotrax import georeference
@@ -17,18 +18,22 @@ from geotrax.georeference import (
     add_georeferencing_args,
     compute_refinement_hash,
     get_master_to_ortho_registration,
+    get_road_region,
     read_registration_cache,
     report_track_coverage,
     save_homography,
     validate_refinement_config,
     write_registration_cache,
 )
+from geotrax.utils import registration
 from geotrax.utils.config_utils import load_config
 from geotrax.utils.registration import (
     MAX_RADIAL_SHIFT,
     PlanarModel,
     Registration,
     _choose_radial,
+    _features_beside_bare_road,
+    _truncated_score,
     estimate_registration,
     fit_planar_model,
     guided_matches,
@@ -206,6 +211,185 @@ def test_registration_removes_the_destination_cameras_distortion(destination):
     assert np.abs(reg.model.apply(grid) - reference_model.apply(grid)).max() < 1.0
 
 
+def _scene_with_rooftops(destination, truth):
+    """A cross of roads spanning the frame; everything beside it is displaced outwards, like tall buildings.
+
+    Returns the source image and the function telling which destination positions lie on the road.
+    """
+    centre = np.array([WIDTH / 2, HEIGHT / 2])
+
+    def on_road(points):
+        relative = np.abs(project(np.linalg.inv(TRUE_H), points) - centre)
+        return (relative[:, 0] < 70) | (relative[:, 1] < 60)
+
+    xs, ys = np.meshgrid(np.arange(WIDTH, dtype=np.float64), np.arange(HEIGHT, dtype=np.float64))
+    pixels = np.column_stack((xs.ravel(), ys.ravel()))
+    mapped = truth.apply(pixels)
+    roofs = truth.apply(centre + (pixels - centre) * 0.985)
+    mapped = np.where(on_road(mapped)[:, None], mapped, roofs)
+    maps = [mapped[:, i].reshape(HEIGHT, WIDTH).astype(np.float32) for i in (0, 1)]
+    return cv2.remap(destination, *maps, cv2.INTER_LINEAR), on_road
+
+
+def test_fit_to_road_features_ignores_the_parallax_of_rooftops(destination):
+    truth = PlanarModel(TRUE_H, -0.05, 0.0, WIDTH, HEIGHT)
+    source, on_road = _scene_with_rooftops(destination, truth)
+    everything = estimate_registration(source, destination, logger, REFINEMENT, {'mode': 'auto'}, **_matching())
+    road = estimate_registration(source, destination, logger, REFINEMENT, {'mode': 'auto'}, on_road=on_road,
+                                 **_matching())
+    ends = np.array([[15, 225], [785, 225], [400, 15], [400, 435], [400, 225]], dtype=float)
+
+    def error(reg):
+        return np.linalg.norm(reg.model.apply(ends) - truth.apply(ends), axis=1).max()
+
+    assert error(road) < 1.0 < error(everything)
+    assert road.model.k1 == pytest.approx(-0.05, abs=0.01)
+    assert road.road_note.startswith('fitted to') and road.road_note in road.stats_text(('master', 'ortho'))
+    assert everything.road_note == ''
+
+
+def _long_road(points):
+    """Whether destination positions lie on a road 140 px wide along the whole frame."""
+    return np.abs(project(np.linalg.inv(TRUE_H), points)[:, 1] - HEIGHT / 2) < 70
+
+
+def test_features_beside_a_bare_road_are_found_within_reach_of_it():
+    model = PlanarModel(TRUE_H, 0.0, 0.0, WIDTH, HEIGHT)
+    xs, ys = np.meshgrid(np.arange(5, WIDTH, 10.0), np.arange(5, HEIGHT, 10.0))
+    frame = np.column_stack((xs.ravel(), ys.ravel()))
+    keypoints = model.apply(frame)
+    inliers = frame[_long_road(keypoints)]
+    reach = registration.ROAD_REACH * WIDTH
+
+    beside, bare = _features_beside_bare_road(keypoints, model, _long_road, inliers)
+    assert bare == 0.0 and not beside.any()
+
+    beside, bare = _features_beside_bare_road(keypoints, model, _long_road, inliers[inliers[:, 0] < 400])
+    assert bare == pytest.approx((WIDTH - 400 - reach) / WIDTH, abs=0.03)
+    assert frame[beside, 0].min() == pytest.approx(400, abs=20)
+    assert beside[(frame[:, 0] > 400 + reach) & (np.abs(frame[:, 1] - HEIGHT / 2) < 70 + 0.9 * reach)].all()
+
+    beside, bare = _features_beside_bare_road(keypoints, model, _long_road, np.empty((0, 2)))
+    assert bare == 1.0 and beside.any()
+    beside, bare = _features_beside_bare_road(keypoints, model, lambda points: np.zeros(len(points), bool), inliers)
+    assert bare == 0.0 and not beside.any()
+
+
+def test_plain_stretch_of_road_is_fitted_through_the_features_beside_it(destination):
+    truth = PlanarModel(TRUE_H, -0.05, 0.0, WIDTH, HEIGHT)
+    source, on_road = _scene_with_rooftops(destination, truth)
+    source[155:295, 600:] = 110
+
+    def register(**kwargs):
+        reg = estimate_registration(source, destination, logger, REFINEMENT, {'mode': 'auto'}, **kwargs, **_matching())
+        ends = np.array([[15, 225], [785, 225], [400, 15], [400, 435]], dtype=float)
+        return np.linalg.norm(reg.model.apply(ends) - truth.apply(ends), axis=1), reg.road_note
+
+    road, note = register(on_road=on_road)
+    whole, _ = register()
+    assert note.startswith('fitted to') and 'and to features beside the' in note
+    assert road.mean() < whole.mean()
+
+
+def test_mostly_plain_road_keeps_the_whole_frame_fit(destination):
+    truth = PlanarModel(TRUE_H, 0.0, 0.0, WIDTH, HEIGHT)
+    source = _render_source(destination, truth)
+    source[155:295, 240:] = 110
+
+    def register(**kwargs):
+        return estimate_registration(source, destination, logger, REFINEMENT, {'mode': 'none'}, **kwargs, **_matching())
+
+    kept, whole = register(on_road=_long_road), register()
+    assert 'of the visible road has no inliers nearby' in kept.road_note
+    np.testing.assert_allclose(kept.model.homography, whole.model.homography)
+
+
+def test_whole_frame_fit_is_kept_when_it_explains_the_road_as_well(destination, monkeypatch):
+    truth = PlanarModel(TRUE_H, -0.05, 0.0, WIDTH, HEIGHT)
+    source, on_road = _scene_with_rooftops(destination, truth)
+
+    def register():
+        return estimate_registration(source, destination, logger, REFINEMENT, {'mode': 'none'}, on_road=on_road,
+                                     **_matching())
+
+    assert register().road_note.startswith('fitted to')
+    monkeypatch.setattr(registration, '_truncated_score', lambda *_: 1.0)
+    kept = register()
+    whole = estimate_registration(source, destination, logger, REFINEMENT, {'mode': 'none'}, **_matching())
+    assert kept.road_note.startswith('whole-frame fit kept: it agrees')
+    np.testing.assert_allclose(kept.model.homography, whole.model.homography)
+
+
+@pytest.mark.parametrize('half_width, note', [(-1, 'only 0 inliers on the road'), (12, 'span only')])
+def test_whole_frame_fit_is_kept_without_enough_road(destination, half_width, note):
+    truth = PlanarModel(TRUE_H, 0.0, 0.0, WIDTH, HEIGHT)
+    source = _render_source(destination, truth)
+
+    def narrow_road(points):
+        return np.abs(project(np.linalg.inv(TRUE_H), points)[:, 1] - HEIGHT / 2) < half_width
+
+    reg = estimate_registration(source, destination, logger, REFINEMENT, {'mode': 'auto'}, on_road=narrow_road,
+                                **_matching())
+    whole = estimate_registration(source, destination, logger, REFINEMENT, {'mode': 'auto'}, **_matching())
+    assert note in reg.road_note and reg.road_note.startswith('whole-frame fit kept')
+    np.testing.assert_allclose(reg.model.homography, whole.model.homography)
+
+
+def test_score_counts_every_part_of_the_frame_the_same():
+    rng = np.random.default_rng(6)
+    model = PlanarModel(np.eye(3), 0.0, 0.0, WIDTH, HEIGHT)
+    centre = rng.uniform([400, 200], [500, 260], size=(900, 2))
+    corner = rng.uniform([0, 0], [100, 100], size=(10, 2))
+    src = np.vstack((centre, corner))
+    dst = src.copy()
+    dst[-10:] += 50.0
+    assert _truncated_score(model, src, dst, 3.0) > 1.0
+    assert _truncated_score(model, src[:-10], dst[:-10], 3.0) == 0.0
+    assert _truncated_score(model, corner[:1], corner[:1] + 1.0, 3.0) == pytest.approx(2.0)
+
+
+ORTHO_PARAMS = (126.63, 37.4, 3.4e-7, -2.71e-7, 0.0, 0.0)
+
+
+def _segmentation(x1=1000):
+    """One 1000 x 100 px lane polygon (about 30 x 3 m)."""
+    return pd.DataFrame({'Section': ['N1'], 'Lane': [1], 'tlx': [0], 'tly': [0], 'blx': [0], 'bly': [100],
+                         'brx': [x1], 'bry': [100], 'trx': [x1], 'try': [0]})
+
+
+def _georef(**refinement):
+    config = load_config('default', logger)['georef']
+    return {**config, 'refinement': {**config['refinement'], **refinement}}
+
+
+def test_road_region_is_the_lane_polygons_widened_in_metres():
+    points = np.array([[500.0, 50.0], [500.0, 130.0], [500.0, 160.0], [500.0, 190.0]])
+    inside = get_road_region(_segmentation(), _georef(road_margin_m=2.0), ORTHO_PARAMS, 'A', logger).contains(points)
+    assert inside.tolist() == [True, True, True, False]
+    inside = get_road_region(_segmentation(), _georef(road_margin_m=0), ORTHO_PARAMS, 'A', logger).contains(points)
+    assert inside.tolist() == [True, False, False, False]
+
+
+def test_road_region_is_skipped_when_off_or_without_a_segmentation_file():
+    assert get_road_region(pd.DataFrame(), _georef(), ORTHO_PARAMS, 'A', logger) is None
+    assert get_road_region(_segmentation(), _georef(road_only=False), ORTHO_PARAMS, 'A', logger) is None
+    assert get_road_region(_segmentation(), _georef(enabled=False), ORTHO_PARAMS, 'A', logger) is None
+
+
+def test_a_wrong_crs_stops_before_any_registration():
+    config = _georef()
+    config['transformation'] = {**config['transformation'], 'target_crs': 'epsg:4326'}
+    with pytest.raises(SystemExit):
+        get_road_region(_segmentation(), config, ORTHO_PARAMS, 'A', logger)
+
+
+@pytest.mark.parametrize('margin', [-1, 'wide', None, True, float('nan')])
+def test_invalid_road_margin_is_rejected(margin):
+    with pytest.raises(SystemExit):
+        validate_refinement_config(_georef(road_margin_m=margin), logger)
+    validate_refinement_config(_georef(road_margin_m=0), logger)
+
+
 def test_unknown_distortion_mode_is_rejected():
     with pytest.raises(ValueError, match='Unknown distortion mode'):
         estimate_registration(np.zeros((8, 8, 3), np.uint8), np.zeros((8, 8, 3), np.uint8), logger,
@@ -224,6 +408,16 @@ def test_implausible_radial_term_is_dropped(caplog):
     assert model is plain
     assert wild.corner_shift() > MAX_RADIAL_SHIFT
     assert 'not a plausible lens' in caplog.text
+
+
+@pytest.mark.parametrize('scores, keeps_radial', [((2.0, 1.0), True), ((1.0, 2.0), False)])
+def test_choice_of_the_radial_term_follows_the_given_scores(scores, keeps_radial):
+    plain = PlanarModel(TRUE_H, 0.0, 0.0, WIDTH, HEIGHT)
+    radial = PlanarModel(TRUE_H, -0.02, 0.0, WIDTH, HEIGHT)
+    points = np.random.default_rng(4).uniform([0, 0], [WIDTH, HEIGHT], size=(200, 2))
+    model, *_ = _choose_radial(plain, points, plain.apply(points), radial, points, radial.apply(points), 'auto',
+                               {'min_improvement': 0.0}, 3.0, logger, points, scores)
+    assert model is (radial if keeps_radial else plain)
 
 
 def _registration():
@@ -268,6 +462,22 @@ def test_refined_registration_leaves_a_legacy_cache_untouched(tmp_path):
     assert (folder / 'A_registration.json').exists()
     assert model.has_distortion and cached[0].k1 == model.k1
     assert len(inliers) == 40
+
+
+def test_changed_segmentation_recomputes_the_cached_registration(tmp_path):
+    (tmp_path / 'master_frames').mkdir()
+    (tmp_path / 'A.png').write_bytes(b'not really a png')
+    master = np.zeros((HEIGHT, WIDTH, 3), np.uint8)
+    config = _georef()
+    regions = [get_road_region(_segmentation(x1), config, ORTHO_PARAMS, 'A', logger) for x1 in (1000, 1000, 2000)]
+    calls = []
+    with patch.object(georeference, 'compute_registration', return_value=_registration()) as compute, \
+            patch.object(georeference, 'get_orthophoto', return_value=np.zeros((10, 10, 3), np.uint8)):
+        for road in [*regions, None]:
+            get_master_to_ortho_registration(master, tmp_path, None, 'A', False, config, logger, road)
+            calls.append(compute.call_count)
+    assert calls == [1, 1, 2, 3]
+    assert compute.call_args.kwargs['on_road'] is None
 
 
 def test_refinement_hash_ignores_the_coverage_thresholds():

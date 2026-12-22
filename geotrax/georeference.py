@@ -10,7 +10,8 @@ using orthophotos. It converts vehicle trajectories from video frame coordinates
 Key features include:
 - Optional master frame approach for robust homography estimation
 - Refinement of every registration by guided matching over the whole frame, with optional estimation of the
-  drone camera's radial lens distortion (cfg -> georef -> refinement / distortion; --geo-refine, --geo-distortion)
+  drone camera's radial lens distortion (cfg -> georef -> refinement / distortion; --geo-refine, --geo-distortion),
+  fitted to the features on the road where the location has a segmentation file (refinement -> road_only)
 - Coverage check of every registration: where its inliers lie, and how far the tracks are from them
 - Optional CUDA acceleration of the image registration (ORB detector; --geo-gpu)
 - Road section and lane assignment using segmentation data
@@ -107,12 +108,15 @@ import logging
 import shutil
 import sys
 import warnings
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 import cv2
 import geopandas as gpd
 import numpy as np
 import pandas as pd
+import shapely
 from PIL import Image, TiffImagePlugin
 from pyproj import CRS, Proj, Transformer
 from pyproj.aoi import AreaOfInterest
@@ -122,6 +126,7 @@ from scipy.ndimage import gaussian_filter1d
 from scipy.signal import savgol_filter
 from scipy.spatial import cKDTree
 from shapely.geometry import Polygon
+from shapely.geometry.base import BaseGeometry
 from tqdm import tqdm
 
 from geotrax import __version__
@@ -147,6 +152,7 @@ from geotrax.utils.registration import (
     Registration,
     estimate_registration,
     inlier_coverage,
+    project,
 )
 
 # Execution-placement keys of cfg -> georef -> matching, at their shipped values (see compute_matching_hash).
@@ -211,10 +217,13 @@ def georeference(args: argparse.Namespace, logger: logging.Logger) -> None:
     ortho_segmentation = get_road_section_lane_geometry(ortho_folder, args.segmentation_folder, location_id, logger)
     pbar.update()
 
+    road = get_road_region(ortho_segmentation, config, ortho_params, location_id, logger)
     if args.no_master:
         pbar.set_postfix_str('computing reference → orthophoto registration')
         ortho = get_orthophoto(ortho_folder, location_id, logger)
-        registration_reference_to_ortho = compute_registration(reference_frame, ortho, ('reference', 'ortho'), location_id, config, logger)
+        registration_reference_to_ortho = compute_registration(
+            reference_frame, ortho, ('reference', 'ortho'), location_id, config, logger,
+            on_road=road.contains if road else None)
         model_reference_to_ortho = registration_reference_to_ortho.model
         inliers_ortho = {'reference -> ortho': registration_reference_to_ortho.dst_inliers}
         pbar.update()
@@ -224,12 +233,15 @@ def georeference(args: argparse.Namespace, logger: logging.Logger) -> None:
         pbar.update()
 
         pbar.set_postfix_str('computing master → orthophoto registration')
-        model_master_to_ortho, master_inliers_ortho = get_master_to_ortho_registration(master_frame, ortho_folder, args.master_folder, location_id, args.recompute, config, logger)
+        model_master_to_ortho, master_inliers_ortho = get_master_to_ortho_registration(
+            master_frame, ortho_folder, args.master_folder, location_id, args.recompute, config, logger, road)
         pbar.update()
 
         pbar.set_postfix_str('computing reference → master registration')
-        registration_reference_to_master = compute_registration(reference_frame, master_frame, ('reference', 'master'), location_id, config, logger,
-                                                                dst_model=model_master_to_ortho)
+        on_road = (lambda points: road.contains(project(model_master_to_ortho.homography, points))) if road else None
+        registration_reference_to_master = compute_registration(
+            reference_frame, master_frame, ('reference', 'master'), location_id, config, logger,
+            dst_model=model_master_to_ortho, on_road=on_road)
         model_reference_to_ortho = registration_reference_to_master.model.then(model_master_to_ortho.homography)
         inliers_ortho = {'master -> ortho': master_inliers_ortho,
                          'reference -> master': model_reference_to_ortho.apply(registration_reference_to_master.src_inliers)}
@@ -594,6 +606,49 @@ def create_polygon(row: pd.Series) -> Polygon:
     return Polygon([(row['tlx'], row['tly']), (row['blx'], row['bly']), (row['brx'], row['bry']), (row['trx'], row['try'])])
 
 
+@dataclass(frozen=True)
+class RoadRegion:
+    """The road area of a location in orthophoto pixels, and a digest of the polygons it was built from."""
+
+    geometry: BaseGeometry
+    digest: str
+
+    def contains(self, points: np.ndarray) -> np.ndarray:
+        """Whether each orthophoto position, shape (N, 2), lies on the road."""
+        return shapely.contains_xy(self.geometry, points[:, 0], points[:, 1])
+
+
+def get_road_region(ortho_segmentation: pd.DataFrame, config: dict, ortho_params: tuple, location_id: str,
+                    logger: logging.Logger) -> RoadRegion | None:
+    """
+    Build the area whose features the refined registrations are fitted to, from the lane polygons.
+
+    The polygons are merged and widened by cfg -> georef -> refinement -> road_margin_m. Returns None,
+    which fits all features, when refinement or road_only is off, or the location has no
+    segmentation file. The margin is converted to orthophoto pixels in target_crs, so the CRS setup
+    is checked here first, before any registration runs.
+    """
+    refinement = config.get('refinement') or {}
+    if not refinement.get('enabled', False) or not refinement.get('road_only', False):
+        return None
+    if ortho_segmentation.empty:
+        logger.info("Without a segmentation file, the registrations are fitted to all features rather than to those "
+                    "on the road.")
+        return None
+    polygons = shapely.make_valid(ortho_segmentation.apply(create_polygon, axis=1).to_numpy())
+    area = shapely.union_all(polygons)
+    centre = np.array([area.centroid.x, area.centroid.y])
+    probe = np.array([centre, centre + [1, 0], centre + [0, 1]])
+    source_crs, target_crs = config['transformation']['source_crs'], config['transformation']['target_crs']
+    check_crs(*ortho2geo(probe[:, 0], probe[:, 1], ortho_params), source_crs, target_crs, location_id, logger)
+    local = np.column_stack(ortho2local(probe[:, 0], probe[:, 1], ortho_params, source_crs, target_crs))
+    metres_per_px = np.sqrt(abs(np.linalg.det(local[1:] - local[0])))
+    region = area.buffer(refinement['road_margin_m'] / metres_per_px)
+    shapely.prepare(region)
+    digest = hashlib.sha256(ortho_segmentation.to_csv(index=False).encode()).hexdigest()
+    return RoadRegion(region, digest)
+
+
 def assign_road_section_lane(ortho_x: np.ndarray, ortho_y: np.ndarray, ortho_segmentation: pd.DataFrame) -> tuple:
     """
     Assign road section and lane number to the vehicle trajectory points based on orthophoto segmentation.
@@ -641,7 +696,7 @@ def get_master_frame(ortho_folder: Path, master_folder: Path | None, location_id
 
 def validate_refinement_config(config: dict, logger: logging.Logger) -> None:
     """
-    Stop with an error on a cfg -> georef -> distortion -> mode outside DISTORTION_MODES.
+    Stop with an error on an invalid cfg -> georef -> distortion -> mode or refinement -> road_margin_m.
 
     Checked before any registration runs, so a typo does not cost a full orthophoto registration first.
     """
@@ -649,21 +704,27 @@ def validate_refinement_config(config: dict, logger: logging.Logger) -> None:
     if mode not in DISTORTION_MODES:
         logger.error(f"Invalid cfg -> georef -> distortion -> mode '{mode}'; choose one of {list(DISTORTION_MODES)}.")
         sys.exit(1)
+    margin = (config.get('refinement') or {}).get('road_margin_m', 0.0)
+    if isinstance(margin, bool) or not isinstance(margin, (int, float)) or not 0 <= margin < np.inf:
+        logger.error(f"Invalid cfg -> georef -> refinement -> road_margin_m '{margin}'; it must be a distance in "
+                     f"metres, 0 or more.")
+        sys.exit(1)
 
 
 def compute_registration(img_src: np.ndarray, img_dst: np.ndarray, src_dst: tuple, location_id: str, config: dict,
-                         logger: logging.Logger, dst_model: PlanarModel | None = None) -> Registration:
+                         logger: logging.Logger, dst_model: PlanarModel | None = None,
+                         on_road: Callable[[np.ndarray], np.ndarray] | None = None) -> Registration:
     """
     Register a source image onto a destination image and report the result.
 
     `config` is the whole `cfg -> georef` section: `matching` is forwarded to stabilo, and
-    `refinement` and `distortion` control the refit (see registration.estimate_registration). The
-    stats line is logged as a warning below 50 inliers, and the inliers' coverage of the source
-    frame is checked against `coverage` (report_frame_coverage). Exits with status 1 when no
-    homography is found.
+    `refinement` and `distortion` control the refit (see registration.estimate_registration), which
+    `on_road` limits to the features on the road. The stats line is logged as a warning below 50
+    inliers, and the inliers' coverage of the source frame is checked against `coverage`
+    (report_frame_coverage). Exits with status 1 when no homography is found.
     """
     registration = estimate_registration(img_src, img_dst, logger, config.get('refinement'), config.get('distortion'),
-                                         dst_model, **config['matching'])
+                                         dst_model, on_road, **config['matching'])
     if registration is None:
         sys.exit(1)
 
@@ -739,7 +800,8 @@ def report_track_coverage(x_local: np.ndarray, y_local: np.ndarray, inliers_orth
 
 
 def get_master_to_ortho_registration(master_frame: np.ndarray, ortho_folder: Path, master_folder: Path | None,
-                                     location_id: str, recompute: bool, config: dict, logger: logging.Logger) -> tuple:
+                                     location_id: str, recompute: bool, config: dict, logger: logging.Logger,
+                                     road: RoadRegion | None = None) -> tuple:
     """
     Get the master frame -> orthophoto model, from the per-location cache or by registration.
 
@@ -750,7 +812,8 @@ def get_master_to_ortho_registration(master_frame: np.ndarray, ortho_folder: Pat
     With refinement disabled the legacy '<location_id>.txt' cache is used exactly as before
     (get_master_to_ortho_homography). With refinement enabled the result is cached in
     '<location_id>_registration.json' instead, so a legacy file, such as the one shipped with
-    Songdo Traffic, is never overwritten by a refined result.
+    Songdo Traffic, is never overwritten by a refined result. That cache is recomputed when the
+    segmentation behind `road`, the area the registration is fitted to, changes.
     """
     folder = ortho_folder / 'master_frames' if master_folder is None else master_folder
     if not (config.get('refinement') or {}).get('enabled', False):
@@ -765,6 +828,7 @@ def get_master_to_ortho_registration(master_frame: np.ndarray, ortho_folder: Pat
         'ortho': compute_file_hash(ortho_folder / (location_id + '.png')),
         'matching': compute_matching_hash(config['matching']),
         'refinement': compute_refinement_hash(config),
+        'segmentation': road.digest if road else None,
     }
     if cache_filepath.exists() and not recompute:
         cached = read_registration_cache(cache_filepath, hashes, logger)
@@ -772,7 +836,7 @@ def get_master_to_ortho_registration(master_frame: np.ndarray, ortho_folder: Pat
             return cached
 
     registration = compute_registration(master_frame, get_orthophoto(ortho_folder, location_id, logger), ('master', 'ortho'),
-                                        location_id, config, logger)
+                                        location_id, config, logger, on_road=road.contains if road else None)
     write_registration_cache(cache_filepath, registration, hashes, master_frame.shape, logger)
     return registration.model, registration.dst_inliers
 
@@ -840,6 +904,7 @@ def write_registration_cache(filepath: Path, registration: Registration, hashes:
         'inliers': registration.inliers,
         'rms_px': registration.rms_px,
         'radial_note': registration.radial_note,
+        'road_note': registration.road_note,
         'inliers_master': np.round(registration.src_inliers[keep], 2).tolist(),
         'inliers_ortho': np.round(registration.dst_inliers[keep], 2).tolist(),
     }
@@ -1429,7 +1494,7 @@ def add_georeferencing_args(group) -> dict:
     add_cfg_arg(group, "--geo-detector", "-gdet", choices=DETECTOR_CHOICES, cfg='georef.matching.detector_name', paths=paths,
                 help="Georeferencing registration detector. Classical (OpenCV): orb, sift, rsift, brisk, kaze, akaze. Learning-based (kornia, use --geo-device): xfeat, disk, dedode, keynet, loftr. CAUTION: the reference frame is registered against a north-up orthophoto, so the pair can differ by an arbitrary rotation - only keynet and the classical detectors are rotation invariant. Orthophotos are also very large; lower cfg -> georef -> matching -> downsample_ratio before using a learned detector.")
     add_cfg_arg(group, "--geo-refine", action=argparse.BooleanOptionalAction, cfg='georef.refinement.enabled', paths=paths,
-                help="Refine each georeferencing registration by guided matching over the whole frame (--no-geo-refine: MAGSAC++ estimate only, as before v1.8.0).")
+                help="Refine each georeferencing registration by guided matching over the whole frame (--no-geo-refine: use the MAGSAC++ estimate as it is, without the road fit and the lens distortion).")
     add_cfg_arg(group, "--geo-distortion", choices=list(DISTORTION_MODES), cfg='georef.distortion.mode', paths=paths,
                 help="Radial lens distortion of the drone camera, estimated with each refined registration: 'none', 'estimate' (always), or 'auto' (kept only where it improves the fit).")
     add_cfg_arg(group, "--geo-device", "-gdev", choices=DEVICE_CHOICES, cfg='georef.matching.device', paths=paths,
