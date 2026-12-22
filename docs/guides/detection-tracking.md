@@ -61,7 +61,7 @@ The default model detects car (including vans, ID 0), bus (1), truck (2) and mot
 geotrax extract video.mp4 --set 'class_conf={1: 0.15, 2: 0.4}'
 ```
 
-The detector runs at the lowest of these thresholds, and each detection is then held to the threshold of its own class *before* it reaches the tracker, so a rejected box never starts or extends a track. Each track later gets a single class by a confidence-weighted vote over its detections, so the output can still hold rows of a class below that class's threshold: detections of another class on the same track, kept under their own class's threshold. The thresholds also apply in SAHI mode. Lowering a threshold lets more boxes compete for [`ultralytics.max_det`](../reference/config/ultralytics.md#ultralytics.max_det), so raise that if a dense scene hits the cap.
+The detector runs at the lowest of these thresholds, and each detection is then held to the threshold of its own class *before* it reaches the tracker, so a rejected box never starts or extends a track. Each track later gets a single class by a confidence-weighted vote over its detections, so the output can still hold rows of a class below that class's threshold: detections of another class on the same track, kept under their own class's threshold. The thresholds also apply to [tiled inference](tiling.md). Lowering a threshold lets more boxes compete for [`ultralytics.max_det`](../reference/config/ultralytics.md#ultralytics.max_det), so raise that if a dense scene hits the cap.
 
 ## Trackers
 

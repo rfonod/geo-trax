@@ -12,7 +12,7 @@ Geo-trax applied to the Songdo experiment: 10 drones over 20 intersections, abou
 
 ## Install
 
-Geo-trax needs Python 3.11 to 3.13.
+Geo-trax needs Python 3.11 to 3.14.
 
 ```bash
 python -m pip install geo-trax

@@ -15,11 +15,12 @@ implementation shared by the georeferencing stage and the analysis tools.
 
 estimate_registration() adds an optional refinement on top of stabilo's MAGSAC++ estimate: guided
 matching over the whole frame, a robust refit of the homography, optionally together with a radial
-lens-distortion term of the source camera (PlanarModel), and the inliers needed for a coverage check
-(inlier_coverage).
+lens-distortion term of the source camera (PlanarModel) and optionally to the features on the road
+alone, and the inliers needed for a coverage check (inlier_coverage).
 """
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -247,6 +248,52 @@ so a looser cut averages the two and hides the lens distortion (seen at Songdo l
 """
 
 
+SCORE_GRID = 6
+"""Grid cells along the frame's width over which the score deciding on the radial term is averaged."""
+
+SCORE_CELL_MATCHES = 3
+"""Matches a grid cell needs to count in that score."""
+
+MIN_ROAD_INLIERS = 50
+"""Inliers on the road needed to accept the fit to the road; with fewer, the whole-frame fit is kept."""
+
+MIN_ROAD_HULL_SHARE = 0.1
+"""Share of the source frame that the inliers on the road must span (convex hull).
+
+A single straight road, or one that only crosses a corner of the frame, does not pin down a
+homography, so the whole-frame fit is kept.
+"""
+
+ROAD_REACH = 0.1
+"""How far an inlier on the road pins down the road around it, as a share of the frame's width.
+
+Where the visible road has no inlier within this distance (plain asphalt, or features the orthophoto
+does not show), the features beside that stretch, up to the same distance from it, join the fit to
+the road.
+"""
+
+MAX_BARE_ROAD_SHARE = 0.2
+"""Share of the visible road that may lie beyond ROAD_REACH of every inlier on the road; above it, the
+whole-frame fit is kept.
+
+What matters for the fit to the road is less the number of features than how they are spread. In
+tests at the 20 Songdo locations with road features removed at random or from parts of the frame, a
+fit to the remaining ones alone was worse than the whole-frame fit in the outer part of the frame by
+over 5 cm in about half of the cases, at worst by metres. With the checks here, that happened in 1 of
+120 cases, by 7 cm. With all features, at most 7% of the visible road was bare.
+"""
+
+ROAD_SAMPLES = 96
+"""Positions along the frame's width at which the visible road is checked for inliers nearby."""
+
+MAX_ROAD_REFITS = 3
+"""Most rounds of refitting the radial model to the road; each starts from the one before, while that helps.
+
+Where the whole-frame fit misses the lens distortion, one round does not get all the way: each finds
+correct matches farther out than the last.
+"""
+
+
 def undistort_points(points: np.ndarray, k1: float, k2: float, width: int, height: int) -> np.ndarray:
     """Remove radial lens distortion from pixel positions.
 
@@ -363,6 +410,7 @@ class Registration:
         dst_inliers: Destination pixel positions of the final inliers, shape (N, 2); undistorted
             when the destination carried a distortion model.
         radial_note: Why the radial term was kept or dropped; empty when none was fitted.
+        road_note: Whether the model was fitted to road features only; empty when that was not asked for.
     """
 
     model: PlanarModel
@@ -376,6 +424,7 @@ class Registration:
     src_inliers: np.ndarray = field(repr=False)
     dst_inliers: np.ndarray = field(repr=False)
     radial_note: str = ''
+    road_note: str = ''
 
     def stats_text(self, names: tuple) -> str:
         """One-line summary for the log and the master -> orthophoto cache, e.g. `('master', 'ortho')`."""
@@ -385,6 +434,8 @@ class Registration:
         if self.method != 'magsac':
             text += (f"; refined ({self.method}): {self.inliers} inliers out of {self.candidates}, "
                      f"RMS {self.rms_px:.2f} px")
+        if self.road_note:
+            text += f"; {self.road_note}"
         if self.model.has_distortion:
             text += f"; radial k1={self.model.k1:+.5f}, k2={self.model.k2:+.5f}"
         if self.radial_note:
@@ -536,11 +587,13 @@ def _residuals(model: PlanarModel, src: np.ndarray, dst: np.ndarray) -> np.ndarr
 
 
 def _guided_refit(features: tuple, model: PlanarModel, radial: bool, radii: list, ratio: float,
-                  threshold: float) -> tuple:
+                  threshold: float, dst_keep: np.ndarray | None = None) -> tuple:
     """Alternate guided matching and robust refitting over shrinking search radii.
 
     `radii` are in source pixels; each is mapped to destination pixels by the model's local scale and
     held at least at `threshold`, so a low-resolution frame does not search inside the keypoint noise.
+    `dst_keep` (a boolean per destination keypoint) limits the fit to the matches of those keypoints;
+    the matching itself always sees all of them, so its ratio test is unaffected.
     Returns `(model, src, dst)`: the final model and the guided matches of the last radius.
     """
     src_pts, src_desc, dst_pts, dst_desc = features
@@ -552,6 +605,9 @@ def _guided_refit(features: tuple, model: PlanarModel, radial: bool, radii: list
         radius = max(radius_src_px * scale, threshold)
         src_idx, dst_idx = guided_matches(src_pts, src_desc, dst_pts, dst_desc, model, radius, ratio,
                                           context_radius=context_src_px * scale)
+        if dst_keep is not None:
+            kept = dst_keep[dst_idx]
+            src_idx, dst_idx = src_idx[kept], dst_idx[kept]
         if len(src_idx) < min_points:
             break
         src, dst = src_pts[src_idx], dst_pts[dst_idx]
@@ -565,13 +621,25 @@ def _guided_refit(features: tuple, model: PlanarModel, radial: bool, radii: list
 
 
 def _truncated_score(model: PlanarModel, src: np.ndarray, dst: np.ndarray, threshold: float) -> float:
-    """Mean truncated squared residual (the MSAC score): lower is better, outliers cost threshold**2."""
-    return float(np.minimum(_residuals(model, src, dst) ** 2, threshold ** 2).mean())
+    """Mean squared residual with each residual capped at `threshold` (the MSAC cost), averaged per grid cell first.
+
+    The source frame is divided into SCORE_GRID cells along its width, and every cell with at least
+    SCORE_CELL_MATCHES matches counts the same. A mean over the matches would be decided by the frame
+    centre, where most of them lie and lens distortion hardly shows.
+    """
+    cost = np.minimum(_residuals(model, src, dst), threshold) ** 2
+    cells = np.floor(src / (model.width / SCORE_GRID)).astype(int)
+    _, cell, count = np.unique(cells, axis=0, return_inverse=True, return_counts=True)
+    means = np.bincount(cell.ravel(), cost) / count
+    filled = count >= SCORE_CELL_MATCHES
+    return float(means[filled].mean() if filled.any() else cost.mean())
 
 
 def estimate_registration(img_src: np.ndarray, img_dst: np.ndarray, logger: logging.Logger,
                           refinement: dict | None = None, distortion: dict | None = None,
-                          dst_model: PlanarModel | None = None, **stabilizer_kwargs: Any) -> Registration | None:
+                          dst_model: PlanarModel | None = None,
+                          on_road: Callable[[np.ndarray], np.ndarray] | None = None,
+                          **stabilizer_kwargs: Any) -> Registration | None:
     """Register two images, optionally refining stabilo's estimate over the whole frame.
 
     Starts from the same MAGSAC++ homography as
@@ -584,6 +652,19 @@ def estimate_registration(img_src: np.ndarray, img_dst: np.ndarray, logger: logg
     refit can also estimate the radial lens distortion of the source camera, which a homography
     cannot follow: the destination is taken as distortion-free (an orthophoto, or a master frame
     after its own distortion has been removed through `dst_model`).
+
+    With `on_road`, the refined model is then fitted once more, to the matches on the road alone.
+    Rooftops and trees stand above the ground, so towards the frame edges they are displaced
+    outwards, which partly cancels barrel distortion and tilts a fit over all features away from the
+    plane the vehicles drive on. Few features on the road, or features in only one part of it, would
+    leave the rest of the map to extrapolation. So the features beside a stretch of the visible road
+    without inliers within [`ROAD_REACH`][geotrax.utils.registration.ROAD_REACH] are used too, and
+    the whole-frame fit is kept when the road has fewer than
+    [`MIN_ROAD_INLIERS`][geotrax.utils.registration.MIN_ROAD_INLIERS] inliers, when they span less
+    than [`MIN_ROAD_HULL_SHARE`][geotrax.utils.registration.MIN_ROAD_HULL_SHARE] of the frame, when
+    more than [`MAX_BARE_ROAD_SHARE`][geotrax.utils.registration.MAX_BARE_ROAD_SHARE] of the visible
+    road is still without any nearby, or when it agrees with the matches on the road as well as the
+    fit to the road does.
 
     Args:
         img_src: Source image (a video frame or master frame).
@@ -599,6 +680,9 @@ def estimate_registration(img_src: np.ndarray, img_dst: np.ndarray, logger: logg
         dst_model: The destination camera's distortion, removed from the destination keypoints
             first, so the result maps to undistorted destination pixels. Only its `k1`, `k2`,
             `width` and `height` are used.
+        on_road: Tells which destination positions lie on the road: takes positions of shape (N, 2),
+            in (undistorted) destination pixels, and returns N booleans. None fits all features.
+            Needs refinement and a detector with descriptors.
         **stabilizer_kwargs: Passed to stabilo as in
             [`estimate_homography`][geotrax.utils.registration.estimate_homography].
 
@@ -660,31 +744,183 @@ def estimate_registration(img_src: np.ndarray, img_dst: np.ndarray, logger: logg
                            "matching and the radial term are skipped; refitting over its own matches.")
         src, dst = src_matched, dst_matched
         model = fit_planar_model(src[mask], dst[mask], model, False, threshold)
-        method, note = 'refit', ''
+        method, note, road_note = 'refit', '', ''
     else:
         features = (src_features[0].astype(np.float64), src_features[1],
                     to_dst(dst_features[0]), dst_features[1])
         model, src, dst = _guided_refit(features, model, False, radii, ratio, threshold)
-        method, note = 'guided', ''
+        method, note, road_note = 'guided', '', ''
         if len(src) < 4:
             logger.warning("Guided matching found too few matches; keeping the MAGSAC++ estimate.")
             src, dst = src_matched, dst_matched
-        elif mode != 'none':
-            radial_model, radial_src, radial_dst = _guided_refit(features, model, True, radii, ratio, threshold)
-            model, src, dst, note = _choose_radial(model, src, dst, radial_model, radial_src, radial_dst, mode,
-                                                   distortion, threshold, logger)
+        else:
+            plain_model = radial_model = model
+            if mode != 'none':
+                radial_model, radial_src, radial_dst = _guided_refit(features, model, True, radii, ratio, threshold)
+                model, src, dst, note = _choose_radial(model, src, dst, radial_model, radial_src, radial_dst, mode,
+                                                       distortion, threshold, logger)
+            if on_road is not None:
+                road_fit = _fit_to_road(features, model, plain_model, radial_model, on_road, radii, ratio,
+                                        threshold, mode, distortion, logger)
+                road_note = road_fit[-1]
+                if road_fit[0] is not None:
+                    model, src, dst, note = road_fit[:4]
 
     residuals = _residuals(model, src, dst)
     inliers = residuals < threshold
     rms = float(np.sqrt(np.mean(residuals[inliers] ** 2))) if inliers.any() else float('nan')
     return Registration(model, method, (n_src_kpts, n_dst_kpts), magsac_inliers, magsac_matches, int(inliers.sum()),
-                        len(src), rms, src[inliers], dst[inliers], note)
+                        len(src), rms, src[inliers], dst[inliers], note, road_note)
+
+
+def _fit_to_road(features: tuple, whole: PlanarModel, plain_start: PlanarModel, radial_start: PlanarModel,
+                 on_road: Callable[[np.ndarray], np.ndarray], radii: list, ratio: float, threshold: float, mode: str,
+                 distortion: dict, logger: logging.Logger) -> tuple:
+    """Refit a whole-frame model to the matches on the road, unless they pin the map down too poorly.
+
+    The first fit uses the matches on the road alone. If parts of the visible road lie beyond
+    ROAD_REACH of its inliers, the fit is repeated with the features beside those parts added. The
+    second fit is used even if it agrees less closely with the road, since no match can show how far
+    off the first one is where the road is bare.
+
+    Returns `(model, src, dst, radial_note, road_note)`. The matches returned are those of all
+    features around the road model, so its inliers show where in the frame the model holds, not only
+    where it was fitted. `model` is None when `whole`, the whole-frame fit, is kept; `road_note`
+    says why.
+
+    Candidates are compared by `_truncated_score` over the matches on the road that any of them finds,
+    with every stretch of visible road without inliers nearby counted as the worst score. Without
+    that, a model that agrees closely with the road in one part of the frame would beat one that
+    agrees with all of it.
+
+    With `mode` auto, the radial term is kept here unless it makes that score worse. The larger
+    `min_improvement` guards against parallax passing for lens distortion, which features on the road
+    do not have. `min_hull_share` applies only when `whole` has no radial term: dropping a term the
+    whole frame supports would leave a homography that fits the road worse than `whole` does.
+
+    Only the source keypoints that `whole` maps to within twice the largest search radius of the
+    destination keypoints fitted to are matched, which gives the same fit several times faster.
+    """
+    road = on_road(features[2])
+    limits = {**distortion, 'min_improvement': 0.0}
+    if whole.has_distortion:
+        limits['min_hull_share'] = 0.0
+
+    def nearby(keep: np.ndarray) -> tuple:
+        if not keep.any():
+            return features
+        distance, _ = cKDTree(features[2][keep]).query(whole.apply(features[0]))
+        near = distance < 2 * max(radii) * whole.local_scale()
+        return features[0][near], features[1][near], features[2], features[3]
+
+    def matches_of(model: PlanarModel, among: tuple) -> tuple:
+        scale = model.local_scale()
+        src_idx, dst_idx = guided_matches(*among, model, max(radii[-1] * scale, threshold), ratio,
+                                          context_radius=max(radii) * scale)
+        src, dst = among[0][src_idx], among[2][dst_idx]
+        return src, dst, road[dst_idx], _residuals(model, src, dst) < threshold
+
+    near_road = nearby(road)
+
+    def assess(model: PlanarModel) -> dict:
+        src, dst, on, agree = matches_of(model, near_road)
+        inliers = src[on & agree]
+        beside, bare = _features_beside_bare_road(features[2], whole, on_road, inliers)
+        return {'model': model, 'src': src[on], 'dst': dst[on], 'inliers': inliers, 'beside': beside, 'bare': bare}
+
+    def scores(*candidates: dict) -> tuple:
+        src = np.vstack([c['src'] for c in candidates])
+        dst = np.vstack([c['dst'] for c in candidates])
+        miss = threshold ** 2
+        return tuple(c['bare'] * miss + (1 - c['bare']) * _truncated_score(c['model'], src, dst, threshold)
+                     if len(src) else miss for c in candidates)
+
+    def better(candidate: dict, than: dict) -> bool:
+        ours, theirs = scores(candidate, than)
+        return ours < theirs
+
+    def fit(keep: np.ndarray) -> tuple:
+        among = nearby(keep)
+        model, src, dst = _guided_refit(among, plain_start, False, radii, ratio, threshold, keep)
+        plain = assess(model)
+        if mode == 'none':
+            return plain, ''
+        start = radial_start if radial_start.corner_shift() <= MAX_RADIAL_SHIFT else plain_start
+        radial = None
+        for _ in range(MAX_ROAD_REFITS):
+            model, radial_src, radial_dst = _guided_refit(among, start, True, radii, ratio, threshold, keep)
+            refitted = assess(model)
+            plausible = model.corner_shift() <= MAX_RADIAL_SHIFT
+            if radial is not None and not (plausible and better(refitted, than=radial)):
+                break
+            radial, matches, start = refitted, (radial_src, radial_dst), model
+            if not plausible:
+                break
+        agreeing = None
+        if not whole.has_distortion:
+            frame_src, _, _, agree = matches_of(radial['model'], features)
+            agreeing = frame_src[agree]
+        chosen, _, _, note = _choose_radial(plain['model'], src, dst, radial['model'], *matches, mode, limits,
+                                            threshold, logger, agreeing, scores(plain, radial))
+        return (radial if chosen is radial['model'] else plain), note
+
+    def kept(reason: str) -> tuple:
+        return None, None, None, '', f'whole-frame fit kept: {reason}'
+
+    best, note = fit(road)
+    filled = best['bare']
+    if filled:
+        best, note = fit(road | best['beside'])
+
+    count = len(best['inliers'])
+    if count < MIN_ROAD_INLIERS:
+        return kept(f'only {count} inliers on the road')
+    if best['bare'] > MAX_BARE_ROAD_SHARE:
+        return kept(f"{best['bare']:.0%} of the visible road has no inliers nearby")
+    hull = inlier_coverage(best['inliers'], whole.width, whole.height)['hull_share']
+    if hull < MIN_ROAD_HULL_SHARE:
+        return kept(f'the inliers on the road span only {hull:.0%} of the frame')
+    if not better(best, than=assess(whole)):
+        return kept('it agrees with the features on the road as well as a fit to them does')
+
+    road_note = f'fitted to {count} inliers on the road'
+    if filled:
+        road_note += f', and to features beside the {filled:.0%} of it without any'
+    src, dst, _, _ = matches_of(best['model'], features)
+    return best['model'], src, dst, note, road_note
+
+
+def _features_beside_bare_road(dst_points: np.ndarray, model: PlanarModel, on_road: Callable[[np.ndarray], np.ndarray],
+                               road_inliers: np.ndarray) -> tuple:
+    """Find the destination keypoints near the visible road that has no inlier within ROAD_REACH.
+
+    `road_inliers` are source positions. Returns a boolean per destination keypoint, True within
+    ROAD_REACH of such a bare stretch, and the share of the visible road that is bare.
+    """
+    step = model.width / ROAD_SAMPLES
+    xs, ys = np.meshgrid(np.arange(step / 2, model.width, step), np.arange(step / 2, model.height, step))
+    frame = np.column_stack((xs.ravel(), ys.ravel()))
+    visible = frame[on_road(model.apply(frame))]
+    reach = ROAD_REACH * model.width
+    bare = visible
+    if len(road_inliers) and len(visible):
+        bare = visible[cKDTree(road_inliers).query(visible)[0] > reach]
+    if not len(bare):
+        return np.zeros(len(dst_points), dtype=bool), 0.0
+    distance, _ = cKDTree(model.apply(bare)).query(dst_points, distance_upper_bound=reach * model.local_scale())
+    return np.isfinite(distance), len(bare) / len(visible)
 
 
 def _choose_radial(plain: PlanarModel, plain_src: np.ndarray, plain_dst: np.ndarray, radial: PlanarModel,
                    radial_src: np.ndarray, radial_dst: np.ndarray, mode: str, distortion: dict, threshold: float,
-                   logger: logging.Logger) -> tuple:
-    """Keep the radial model or fall back to the plain one; returns `(model, src, dst, note)`."""
+                   logger: logging.Logger, hull_points: np.ndarray | None = None,
+                   scores: tuple | None = None) -> tuple:
+    """Keep the radial model or fall back to the plain one; returns `(model, src, dst, note)`.
+
+    `hull_points` are the source positions whose hull is held against `min_hull_share`; by default
+    the inliers of the radial model among its own matches. `scores` are those of the plain and the
+    radial model, lower being better; by default `_truncated_score` over the matches of both.
+    """
     plain_choice = (plain, plain_src, plain_dst)
     if len(radial_src) < 5:
         return (*plain_choice, 'radial term dropped: too few guided matches')
@@ -696,13 +932,15 @@ def _choose_radial(plain: PlanarModel, plain_src: np.ndarray, plain_dst: np.ndar
     if mode == 'estimate':
         return radial, radial_src, radial_dst, 'radial term estimated'
 
-    src = np.vstack([plain_src, radial_src])
-    dst = np.vstack([plain_dst, radial_dst])
-    plain_score = _truncated_score(plain, src, dst, threshold)
-    radial_score = _truncated_score(radial, src, dst, threshold)
+    if scores is None:
+        src = np.vstack([plain_src, radial_src])
+        dst = np.vstack([plain_dst, radial_dst])
+        scores = _truncated_score(plain, src, dst, threshold), _truncated_score(radial, src, dst, threshold)
+    plain_score, radial_score = scores
     gain = 1.0 - radial_score / plain_score if plain_score > 0 else 0.0
-    inliers = _residuals(radial, radial_src, radial_dst) < threshold
-    hull = inlier_coverage(radial_src[inliers], radial.width, radial.height)['hull_share']
+    if hull_points is None:
+        hull_points = radial_src[_residuals(radial, radial_src, radial_dst) < threshold]
+    hull = inlier_coverage(hull_points, radial.width, radial.height)['hull_share']
     min_gain = distortion.get('min_improvement', 0.03)
     min_hull = distortion.get('min_hull_share', 0.4)
     if gain < min_gain:

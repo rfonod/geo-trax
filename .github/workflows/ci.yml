@@ -23,12 +23,16 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest]
-        python-version: ['3.11', '3.13']
+        python-version: ['3.11', '3.13', '3.14']
         include:
           - os: macos-latest
             python-version: '3.11'
+          - os: macos-latest
+            python-version: '3.14'
           - os: windows-latest
             python-version: '3.11'
+          - os: windows-latest
+            python-version: '3.14'
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4

@@ -608,7 +608,10 @@ def compute_errors_per_video(df_stanford, df_extracted):
         # find the closest distance between the Stanford AV trajectory point and the line connecting the 2 closest points from our dataset
         denumerator = np.linalg.norm(np.array(point_2) - np.array(point_1))
         closest_distance = (
-            np.abs(np.cross(np.array(point_2) - np.array(point_1), np.array(point_1) - np.array(point_stanford)))
+            abs(
+                (point_2[0] - point_1[0]) * (point_1[1] - point_stanford[1])
+                - (point_2[1] - point_1[1]) * (point_1[0] - point_stanford[0])
+            )
             / denumerator
         )
         positional_errors.append(closest_distance)
