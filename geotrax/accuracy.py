@@ -100,7 +100,7 @@ from geotrax.utils.registration import PlanarModel, inlier_coverage
 DISTANCE_LIMITS_M = (5, 10, 25, 50)
 
 # Median offset (m) of held-out road features per class, over the 20 Songdo locations; see the
-# "Accuracy report" section of docs/guides/georeference.md for how it was measured.
+# "Accuracy report" section of docs/guides/accuracy.md for how it was measured.
 TYPICAL_OFFSETS_M = (0.04, 0.06, 0.14, 0.30, 0.56)
 
 # One color per class, light (near an inlier) to dark (far from any): one hue with even lightness steps.

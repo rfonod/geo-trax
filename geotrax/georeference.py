@@ -766,7 +766,7 @@ def report_frame_coverage(points: np.ndarray, width: int, height: int, src_dst: 
     if too_little and key not in _coverage_warnings_issued:
         _coverage_warnings_issued.add(key)
         logger.warning(message + " Positions far from the inliers are extrapolated and less accurate; see "
-                       "https://rfonod.github.io/geo-trax/guides/georeference/#registration-accuracy")
+                       "https://rfonod.github.io/geo-trax/guides/accuracy/#coverage-check")
     else:
         logger.info(message)
     return stats

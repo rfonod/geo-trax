@@ -1,13 +1,13 @@
 # Batch processing
 
-`geotrax batch` is the primary entry point. It runs every stage in order for one video or for every video below a folder:
+`geotrax batch` is the command to start with ([How it works](how-it-works.md) shows what the stages do and which files they exchange). It runs every stage in order for one video or for every video below a folder:
 
 1. **Extract**: detection, tracking and stabilization ([guide](extract.md)).
 2. **Georeference**: registration against an orthophoto ([guide](georeference.md)), unless `--no-geo`.
 3. **Visualize**: annotated videos ([guide](visualize.md)).
 4. **Plot**: trajectory and distribution plots ([guide](plot.md)).
 
-[Aggregate](aggregate.md) and [export](export.md) are not part of `batch`; run them afterwards on the finished tree. The [accuracy report](georeference.md#accuracy-report), which maps how well each location is registered, is a separate command too.
+[Aggregate](aggregate.md) and [export](export.md) are not part of `batch`; run them afterwards on the finished tree. The [accuracy report](accuracy.md#accuracy-report), which maps how well each location is registered, is a separate command too.
 
 ## Examples
 

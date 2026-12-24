@@ -210,7 +210,7 @@ georef:
   # height, do not tilt the fit or hide lens distortion, mostly towards the frame edges. Risk: few
   # road features, or features in only one part of the frame, say little about the rest. So the features
   # beside a stretch of road without any are used too, and the fit to all features is kept if the road has
-  # too few, if they leave much of it uncovered, or if that fit agrees with them as well. See https://rfonod.github.io/geo-trax/guides/georeference/#registration-accuracy
+  # too few, if they leave much of it uncovered, or if that fit agrees with them as well. See https://rfonod.github.io/geo-trax/guides/accuracy/#fitting-to-the-road
   refinement:
     enabled: true              # Refit each registration (reference -> master, master -> orthophoto, or reference -> orthophoto) over guided matches; [true, false] — CLI: --geo-refine / --no-geo-refine
     search_radii_pct: [1.2, 0.5, 0.25]  # Guided-matching search radii, one refit per radius [% of the source frame's width, so any resolution]; 46, 19 and 10 px on a 3840-px (4K) frame; never below threshold_px; list of (0, inf)

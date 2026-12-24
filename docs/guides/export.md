@@ -89,6 +89,11 @@ m = lines.explore(column="Vehicle_Class", categorical=True, tooltip=["Vehicle_ID
 m.save("U_video_cut_map.html")
 ```
 
+<figure markdown="span">
+  [![Vehicle trajectories of the sample clip as lines in longitude and latitude, colored by mean speed from dark blue (slow) to yellow (72 km/h)](../images/export/map.webp){ width="70%" }](../images/export/map.webp)
+  <figcaption>The static map that this code draws: one line per vehicle, colored by its mean speed in km/h.</figcaption>
+</figure>
+
 ### Converting to other formats
 
 [GDAL's `ogr2ogr`](https://gdal.org/programs/ogr2ogr.html) (bundled with QGIS, or `conda install -c conda-forge gdal`) converts to anything GDAL writes, such as KML for Google Earth or a Shapefile for older GIS tools:

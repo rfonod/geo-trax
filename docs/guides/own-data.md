@@ -11,6 +11,11 @@ Pixel-coordinate trajectories need nothing but the video: `geotrax batch video.m
 | A flight log per video | `Timestamp`, and `geotrax aggregate` | [Flight logs](#flight-logs) |
 | A local CRS for your region | correct local coordinates, speeds, accelerations and dimensions | [Settings to adapt](#settings-to-adapt) |
 
+<figure markdown="span">
+  [![The three image assets of the sample location: a north-up orthophoto, a drone frame used as the master frame, and the orthophoto with colored lane polygons labelled by road section](../images/own-data/location_files.webp)](../images/own-data/location_files.webp)
+  <figcaption>The files that describe one location, here the sample intersection (named <code>A</code> to match the examples on this page). The colors only separate neighboring road sections. Select the image for full size.</figcaption>
+</figure>
+
 ## Location IDs
 
 geo-trax finds a video's orthophoto, master frame and segmentation by its **location ID**: the first run of letters in the filename, ended by a digit, `_` or `-`. `A1.mp4`, `A_D1_2022-10-07.mp4` and `A-north.mp4` all belong to location `A`, and `Gate3.mp4` to `Gate`. Keep the case consistent with the asset files: `a1.mp4` looks for `a.png`.
@@ -99,7 +104,7 @@ A master frame is one fixed frame per location that every video at that location
 
     [`tools/find_master_frames.py`](https://github.com/rfonod/geo-trax/blob/main/tools/find_master_frames.py) picks the best frame per location from the flight logs instead. The `tools/` scripts are in the source repository, not in the PyPI package, so clone the repository to use them.
 
-On first use geo-trax registers the master frame against the orthophoto and caches the result as `master_frames/A_registration.json`, so that folder must be writable. [`geotrax accuracy`](georeference.md#accuracy-report) then maps which parts of the road are well registered, which helps to judge a new master frame.
+On first use geo-trax registers the master frame against the orthophoto and caches the result as `master_frames/A_registration.json`, so that folder must be writable. [`geotrax accuracy`](accuracy.md#accuracy-report) then maps which parts of the road are well registered, which helps to judge a new master frame.
 
 ## Lane segmentation
 
@@ -115,7 +120,12 @@ Section,Lane,tlx,tly,blx,bly,brx,bry,trx,try
 - `Lane`: the lane label written to `Lane_Number`.
 - `tlx` to `try`: the top-left, bottom-left, bottom-right and top-right corners of the lane, in pixels of `A.png`.
 
-The polygons also tell the georeferencing where the road is: the registrations are fitted to the features on it, which is more accurate than fitting to rooftops and trees as well ([Fitting to the road](georeference.md#fitting-to-the-road)). Trace the visible road surface, and cover the approaches your videos show. If the road has too few features for a reliable fit, all features are used, and the log says so.
+<figure markdown="span">
+  [![A lane polygon drawn on the orthophoto, with its four corners labelled tl, bl, br and tr and their pixel coordinates](../images/own-data/lane_corners.webp){ width="70%" }](../images/own-data/lane_corners.webp)
+  <figcaption>The first row of the example: lane 1 of section <code>1_1</code>. The corners go around the lane in the order tl, bl, br, tr; the dashed lines are the other lanes of the section.</figcaption>
+</figure>
+
+The polygons also tell the georeferencing where the road is: the registrations are fitted to the features on it, which is more accurate than fitting to rooftops and trees as well ([Fitting to the road](accuracy.md#fitting-to-the-road)). Trace the visible road surface, and cover the approaches your videos show. If the road has too few features for a reliable fit, all features are used, and the log says so.
 
 Each lane is one quadrilateral, so split a curved lane into several rows with the same `Section` and `Lane`. Points outside every polygon get no section or lane; avoid overlapping polygons, since a point inside two of them gets only one. Columns after the tenth are ignored. `--plot-segmentations` also needs an overlay image `segmentations/A.png`, which [`tools/viz_segmentations.py`](https://github.com/rfonod/geo-trax/blob/main/tools/viz_segmentations.py) draws from the CSV.
 
@@ -141,11 +151,11 @@ A few defaults are tuned for the Songdo experiment:
 | [`georef.transformation.cutout_width_px`](../reference/config/georef.md#georef.transformation.cutout_width_px) | `15000` | only with cut-outs; [see above](#cut-outs-of-a-larger-orthophoto) |
 
 !!! warning "Set `target_crs` outside South Korea"
-    `Local_X` and `Local_Y` are written in `target_crs`, and speeds, accelerations and vehicle dimensions are measured in it. EPSG:5186 is only accurate in South Korea; elsewhere every distance comes out too long: a true 10 m measures 12.8 m in Vienna and 15.2 m in Los Angeles. geo-trax measures the distortion of `target_crs` at each location and warns when it exceeds 1%, naming the site's UTM zone, e.g. `--set target_crs=epsg:32633` for Vienna. A `target_crs` that is not projected in metres stops the run.
+    `Local_X` and `Local_Y` are written in `target_crs`, and speeds, accelerations and vehicle dimensions are measured in it. EPSG:5186 is only accurate in South Korea; elsewhere every distance comes out too long: a true 10 m measures 12.8 m in Vienna and 15.2 m in Los Angeles. geo-trax measures the distortion of `target_crs` at each location and warns when it exceeds 1%, naming the site's UTM zone, e.g. `--set target_crs=epsg:32633` for Vienna. A `target_crs` that is not projected in meters stops the run.
 
 The GSD is used only to pick the frames for estimating vehicle dimensions (it converts [`r0`](../reference/config/extraction.md#extraction.dimension_estimation.r0), 2.5 m by default, from meters to pixels); the dimensions themselves are measured through the orthophoto. To find it, divide a known ground length, such as a lane width, by its length in pixels in a video frame.
 
-!!! note "GSD default corrected in v1.6.1"
+??? note "Upgrading from v1.6.0 or earlier"
     Up to v1.6.0 the configs shipped `gsd: 0.02725` and `r0: 1.25`, about half the true GSD of the Songdo footage (measured at 0.055 m/px). v1.6.1 doubled both, so `r0` still spans the same 45.87 px and every output is unchanged. If you set one of the two by hand, in a copied config or with `--set`, rescale the other with it: a config that sets only `gsd` now gets `r0: 2.5`.
 
 Set these in a [copied config](configuration.md#your-own-config), or for one run:

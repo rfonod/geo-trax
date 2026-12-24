@@ -49,17 +49,26 @@ For an input `video_file.mp4`, the outputs go to `results/` next to the video by
 One row per vehicle per frame (`<stem><tracks_postfix>.txt`):
 
 ```text
-frame_id, vehicle_id, x_c(unstab), y_c(unstab), w(unstab), h(unstab), x_c(stab), y_c(stab), w(stab), h(stab), class_id, confidence, vehicle_length, vehicle_width
+75,65,2197.51,1282.97,207.577,54.0841,2198.55,1284.85,207.693,54.2123,1,0.890405,205.866,52.9758
 ```
 
-- `frame_id`: frame number (0, 1, ...).
-- `vehicle_id`: unique vehicle identifier (1, 2, ...).
-- `x_c(unstab)`, `y_c(unstab)`, `w(unstab)`, `h(unstab)`: bounding-box center and size in the original frame.
-- `x_c(stab)`, `y_c(stab)`, `w(stab)`, `h(stab)`: the same in the stabilized (reference) frame.
-- `class_id`: 0 car (including vans), 1 bus, 2 truck, 3 motorcycle.
-- `confidence`: detection confidence (0 to 1).
-- `vehicle_length`, `vehicle_width`: estimated vehicle dimensions in pixels, one value per vehicle; `nan` when no estimate could be made (short, stationary or edge-bound tracks).
-- `is_interpolated` (optional 15th column): present only with `--interpolate` (`extraction.interpolate: true`); `0` for a real detection, `1` for a row interpolated to fill a frame gap. Gaps longer than the active tracker's `track_buffer` are left unfilled, since the tracker would not have kept a lost track's ID across a longer occlusion.
+| Column | Name | Meaning |
+|---|---|---|
+| 1 | `frame_id` | Frame number, from 0 |
+| 2 | `vehicle_id` | Vehicle identifier, from 1, unique within the video |
+| 3–6 | `x_c`, `y_c`, `w`, `h` | Center and size of the detection box in the original frame, in pixels |
+| 7–10 | `x_c`, `y_c`, `w`, `h` (stabilized) | The same box in the reference frame, with the drone's motion removed |
+| 11 | `class_id` | `0` car (including vans), `1` bus, `2` truck, `3` motorcycle |
+| 12 | `confidence` | Detection confidence, 0 to 1 |
+| 13–14 | `vehicle_length`, `vehicle_width` | Estimated vehicle size in pixels, one value per vehicle; `nan` when no estimate could be made, e.g. for a track close to the frame edge or a vehicle that only drives diagonally across the frame |
+| 15 | `is_interpolated` | Only with `--interpolate`: `0` for a real detection, `1` for a row filled in between detections |
+
+<figure markdown="span">
+  [![The same turning car twice: on the left with its axis-aligned detection box, center, width and height; on the right with a rotated rectangle showing its estimated length and width](../images/extract/box_and_size.webp)](../images/extract/box_and_size.webp)
+  <figcaption>A turning car of the sample clip. Its detection box measures 66 × 56 px, the car itself about 67 × 33 px. For a moving vehicle, length and width are therefore estimated only from frames in which it drives nearly parallel to an edge of the frame, where the box fits it.</figcaption>
+</figure>
+
+With `--interpolate`, gaps longer than the active tracker's `track_buffer` are left unfilled, since the tracker would not have kept a lost track's ID across a longer occlusion.
 
 Each track has a single class, chosen by a confidence-weighted vote over its detections, so a track can hold rows whose own detection was another class.
 
