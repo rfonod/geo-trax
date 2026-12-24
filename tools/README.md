@@ -324,7 +324,7 @@ Evaluate and compare pipeline components during model development and tuning.
 
 🟢 **General** — Compares tracker performance using trajectory-length distributions and pairwise
 KL divergence. Expects a `results_<tracker>/` subdirectory per tracker alongside each video.
-Defaults to all six supported trackers; restrict with `--trackers`.
+Defaults to all seven supported trackers; restrict with `--trackers`.
 
 ```bash
 python tools/compare_tracking.py /path/to/videos/ --show

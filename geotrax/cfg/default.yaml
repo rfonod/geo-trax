@@ -210,7 +210,7 @@ georef:
   # height, do not tilt the fit or hide lens distortion, mostly towards the frame edges. Risk: few
   # road features, or features in only one part of the frame, say little about the rest. So the features
   # beside a stretch of road without any are used too, and the fit to all features is kept if the road has
-  # too few, if they leave much of it uncovered, or if that fit agrees with them as well. See https://rfonod.github.io/geo-trax/guides/georeference/#registration-accuracy
+  # too few, if they leave much of it uncovered, or if that fit agrees with them as well. See https://rfonod.github.io/geo-trax/guides/accuracy/#fitting-to-the-road
   refinement:
     enabled: true              # Refit each registration (reference -> master, master -> orthophoto, or reference -> orthophoto) over guided matches; [true, false] — CLI: --geo-refine / --no-geo-refine
     search_radii_pct: [1.2, 0.5, 0.25]  # Guided-matching search radii, one refit per radius [% of the source frame's width, so any resolution]; 46, 19 and 10 px on a 3840-px (4K) frame; never below threshold_px; list of (0, inf)
@@ -429,15 +429,15 @@ ultralytics:
 
 # --- Tracking settings ---
 # A single 'active' selector chooses which tracker drives 'geotrax extract'. The complete
-# parameter set for all six supported trackers is kept below, so you can switch algorithm by
+# parameter set for every supported tracker is kept below, so you can switch algorithm by
 # changing one line. Only the active tracker's block is used; the others are ignored.
 # Full reference: https://docs.ultralytics.com/modes/track/
 tracker:
-  active: botsort  # Active tracking algorithm; choices: [botsort, bytetrack, ocsort, deepocsort, fasttrack, tracktrack]
+  active: botsort  # Active tracking algorithm; choices: [botsort, bytetrack, ocsort, deepocsort, fasttrack, tracktrack, ultralytics-tracker]
 
   # BoT-SORT — strong all-round accuracy; motion-based with optional appearance (ReID) and in-tracker GMC.
   botsort:
-    tracker_type: botsort    # Tracker backend; botsort enables GMC and optional ReID; [botsort, bytetrack, ocsort, deepocsort, fasttrack, tracktrack]
+    tracker_type: botsort    # Tracker backend; botsort enables GMC and optional ReID; [botsort, bytetrack, ocsort, deepocsort, fasttrack, tracktrack, ultralytics-tracker]
     track_high_thresh: 0.25  # Detection confidence threshold for first-stage (high-confidence) association; [0.0, 1.0]
     track_low_thresh: 0.1    # Detection confidence threshold for second-stage (low-confidence) recovery; [0.0, 1.0]
     new_track_thresh: 0.25   # Minimum confidence to initialise a new track; higher reduces false track initiations; [0.0, 1.0]
@@ -452,9 +452,9 @@ tracker:
     with_reid: false         # Enable ReID model; requires additional model weights and increases compute; [true, false]
     model: auto              # ReID model name or path; "auto" uses detector-derived features if available; string
 
-  # ByteTrack — fastest and simplest; two-stage association, no ReID/GMC.
+  # ByteTrack — simple and fast; two-stage association, no ReID/GMC.
   bytetrack:
-    tracker_type: bytetrack  # Tracker backend; bytetrack is faster but lacks ReID/GMC; [botsort, bytetrack, ocsort, deepocsort, fasttrack, tracktrack]
+    tracker_type: bytetrack  # Tracker backend; bytetrack is faster but lacks ReID/GMC; [botsort, bytetrack, ocsort, deepocsort, fasttrack, tracktrack, ultralytics-tracker]
     track_high_thresh: 0.25  # Detection confidence threshold for first-stage (high-confidence) association; [0.0, 1.0]
     track_low_thresh: 0.1    # Detection confidence threshold for second-stage (low-confidence) recovery; [0.0, 1.0]
     new_track_thresh: 0.25   # Minimum confidence to initialise a new track; higher reduces false track initiations; [0.0, 1.0]
@@ -464,7 +464,7 @@ tracker:
 
   # OC-SORT — observation-centric, motion-only, ReID-free; robust to occlusion and non-linear motion.
   ocsort:
-    tracker_type: ocsort     # Tracker backend; [botsort, bytetrack, ocsort, deepocsort, fasttrack, tracktrack]
+    tracker_type: ocsort     # Tracker backend; [botsort, bytetrack, ocsort, deepocsort, fasttrack, tracktrack, ultralytics-tracker]
     track_high_thresh: 0.25  # Detection confidence threshold for first-stage (high-confidence) association; [0.0, 1.0]
     track_low_thresh: 0.1    # Detection confidence threshold for second-stage recovery; only used when use_byte=true; [0.0, 1.0]
     new_track_thresh: 0.25   # Minimum confidence to initialise a new track; higher reduces false track initiations; [0.0, 1.0]
@@ -478,7 +478,7 @@ tracker:
 
   # Deep OC-SORT — OC-SORT plus appearance (ReID) features and optional GMC; fewer ID switches in crowds.
   deepocsort:
-    tracker_type: deepocsort  # Tracker backend; [botsort, bytetrack, ocsort, deepocsort, fasttrack, tracktrack]
+    tracker_type: deepocsort  # Tracker backend; [botsort, bytetrack, ocsort, deepocsort, fasttrack, tracktrack, ultralytics-tracker]
     track_high_thresh: 0.3    # Detection confidence threshold for first-stage (high-confidence) association; [0.0, 1.0]
     track_low_thresh: 0.1     # Detection confidence threshold for second-stage recovery; only used when use_byte=true; [0.0, 1.0]
     new_track_thresh: 0.3     # Minimum confidence to initialise a new track; higher reduces false track initiations; [0.0, 1.0]
@@ -499,7 +499,7 @@ tracker:
 
   # FastTracker — occlusion-aware ByteTrack variant with Kalman rollback and init-IoU suppression; ReID-free.
   fasttrack:
-    tracker_type: fasttrack  # Tracker backend; [botsort, bytetrack, ocsort, deepocsort, fasttrack, tracktrack]
+    tracker_type: fasttrack  # Tracker backend; [botsort, bytetrack, ocsort, deepocsort, fasttrack, tracktrack, ultralytics-tracker]
     track_high_thresh: 0.25  # Detection confidence threshold for first-stage (high-confidence) association; [0.0, 1.0]
     track_low_thresh: 0.1    # Detection confidence threshold for second-stage (low-confidence) recovery; [0.0, 1.0]
     new_track_thresh: 0.25   # Minimum confidence to initialise a new track; higher reduces false track initiations; [0.0, 1.0]
@@ -518,7 +518,7 @@ tracker:
 
   # TrackTrack — multi-cue cost (HMIoU + ReID + confidence + angle) with iterative assignment; optional ReID/GMC.
   tracktrack:
-    tracker_type: tracktrack  # Tracker backend; [botsort, bytetrack, ocsort, deepocsort, fasttrack, tracktrack]
+    tracker_type: tracktrack  # Tracker backend; [botsort, bytetrack, ocsort, deepocsort, fasttrack, tracktrack, ultralytics-tracker]
     track_high_thresh: 0.6    # Detection confidence threshold for first-stage (high-confidence) association; [0.0, 1.0]
     track_low_thresh: 0.25    # Detection confidence threshold for second-stage (low-confidence) recovery; [0.0, 1.0]
     new_track_thresh: 0.7     # Minimum confidence to initialise a new track via track-aware initialisation (TAI); [0.0, 1.0]
@@ -542,3 +542,11 @@ tracker:
     # ReID (appearance-based re-identification)
     with_reid: false   # Enable the ReID appearance model; requires extra weights and increases compute; [true, false]
     model: auto        # ReID model name or path; "auto" uses detector-derived features if available; string
+
+  # Ultralytics Tracker — motion and appearance filter that works in seconds, so its settings hold at any frame rate; no extra weights. Keep ultralytics -> agnostic_nms on, or a vehicle whose detected class changes can get a new ID.
+  ultralytics-tracker:
+    tracker_type: ultralytics-tracker  # Tracker backend; [botsort, bytetrack, ocsort, deepocsort, fasttrack, tracktrack, ultralytics-tracker]
+    with_reid: true          # Compare vehicles by the detector's own feature map as well as by motion; needs no extra weights; [true, false]
+    track_low_thresh: 0.1    # Minimum confidence to start or report a track (ultralytics -> conf applies too); weaker detections only support existing tracks; [0.0, 1.0]
+    new_track_thresh: 0.55   # Starting confidence expected of a new track; lower (e.g. 0.25) also reports faint vehicles, with more false tracks; [0.0, 1.0]
+    max_age: 10.0            # Seconds to keep a lost track alive before deletion; higher tolerates longer occlusions; (0.0, inf)

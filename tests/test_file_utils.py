@@ -6,6 +6,8 @@
 import argparse
 from pathlib import Path
 
+import cv2
+import numpy as np
 import pytest
 
 from geotrax.utils.file_utils import (
@@ -16,6 +18,7 @@ from geotrax.utils.file_utils import (
     determine_location_id,
     determine_suffix_and_fourcc,
     get_output_dir,
+    get_video_frame_rate,
     no_vehicles_detected,
     output_folder_exclusion,
     read_recorded_stab_anchor,
@@ -84,6 +87,19 @@ def test_determine_suffix_and_fourcc():
     suffix, fourcc = determine_suffix_and_fourcc()
     assert suffix in {'mp4', 'avi'}
     assert isinstance(fourcc, str) and len(fourcc) == 4
+
+
+def test_get_video_frame_rate(tmp_path):
+    video = tmp_path / 'clip.avi'
+    writer = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*'MJPG'), 12.5, (64, 48))
+    for _ in range(3):
+        writer.write(np.zeros((48, 64, 3), dtype=np.uint8))
+    writer.release()
+    assert get_video_frame_rate(video) == pytest.approx(12.5)
+
+
+def test_get_video_frame_rate_of_an_unreadable_video_is_zero(tmp_path):
+    assert get_video_frame_rate(tmp_path / 'missing.mp4') == 0.0
 
 
 # --- get_output_dir ----------------------------------------------------------

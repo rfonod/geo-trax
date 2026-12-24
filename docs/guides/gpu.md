@@ -16,9 +16,9 @@ python -c "import cv2; print(cv2.__version__, cv2.cuda.getCudaEnabledDeviceCount
 ```
 
 !!! warning "Add `video` to the `BUILD_LIST`"
-    geo-trax needs one OpenCV module beyond the minimal stabilo build. The minimal list in stabilo's guide omits `video`, but the `sparseOptFlow` global-motion-compensation (GMC) method uses `cv2.calcOpticalFlowPyrLK` from that module. It is the default for the **BoT-SORT** (the active default) and **TrackTrack** trackers, and an option for **DeepOCSORT** (`tracker.<name>.gmc_method`). GMC runs during **track association on the original, pre-stabilization frames**, so Stabilo does not make it redundant. Without `video` you get a `cv2 has no attribute 'calcOpticalFlowPyrLK'` warning and GMC silently falls back to identity.
+    geo-trax needs one OpenCV module beyond the minimal stabilo build. The minimal list in stabilo's guide omits `video`, but the `sparseOptFlow` global-motion-compensation (GMC) method uses `cv2.calcOpticalFlowPyrLK` from that module. It is the default for the **BoT-SORT** (the active default) and **TrackTrack** trackers, and an option for **DeepOCSORT** (`tracker.<name>.gmc_method`). The **Ultralytics Tracker** always uses it. GMC runs during **track association on the original, pre-stabilization frames**, so Stabilo does not make it redundant. Without `video` you get a `cv2 has no attribute 'calcOpticalFlowPyrLK'` warning and GMC silently falls back to identity.
 
-    If you would rather not rebuild, set `gmc_method: none` for your active tracker ([step 3](#3-enable-gpu-per-stage)). That disables camera-motion compensation in tracking; for near-nadir BEV or quasi-stationary drone footage that is often acceptable, but check your tracking quality before relying on it.
+    If you would rather not rebuild, set `gmc_method: none` for your active tracker ([step 3](#3-enable-gpu-per-stage)). That disables camera-motion compensation in tracking; for near-nadir BEV or quasi-stationary drone footage that is often acceptable, but check your tracking quality before relying on it. The Ultralytics Tracker has no such setting, so use another tracker in that case.
 
 ## 2. Install geo-trax without clobbering your CUDA OpenCV
 

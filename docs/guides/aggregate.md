@@ -34,7 +34,7 @@ The location ID is the leading letters of the clip name (`A1` → `A`). All clip
 ## What it does
 
 1. Finds every georeferenced CSV under the input folder and groups them by date, location ID and session.
-2. Concatenates each group, offsetting each file's `Vehicle_ID` by the highest ID before it so IDs stay unique across drones, and adds a `Drone_ID` column.
+2. Concatenates each group, offsetting each file's `Vehicle_ID` by the highest ID before it so IDs stay unique across drones, and adds a `Drone_ID` column. If the first file ends at vehicle 147, for example, vehicle 1 of the second file becomes 148.
 3. Reduces each `Timestamp` to its time of day (`Local_Time`, `HH:MM:SS.fff`) and standardizes the column order and types (lane numbers become strings). No time zone is converted, so `Local_Time` is local only if the flight logs are; the date is kept in the folder and file names.
 4. Writes one CSV per group, plus one ZIP archive per date and location for distribution.
 

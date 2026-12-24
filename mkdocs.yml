@@ -73,12 +73,17 @@ plugins:
 markdown_extensions:
   - admonition
   - attr_list
+  - def_list
   - md_in_html
   - tables
   - toc:
       permalink: true
   - pymdownx.details
-  - pymdownx.superfences
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
   - pymdownx.highlight:
       anchor_linenums: true
   - pymdownx.inlinehilite
@@ -105,6 +110,7 @@ validation:
 nav:
   - Home: index.md
   - Guides:
+      - How it works: guides/how-it-works.md
       - Pipeline:
           - Batch processing: guides/batch.md
           - Extract: guides/extract.md
@@ -117,6 +123,7 @@ nav:
           - Configuration: guides/configuration.md
           - Your own data: guides/own-data.md
       - Topics:
+          - Registration accuracy: guides/accuracy.md
           - Detection and tracking: guides/detection-tracking.md
           - Feature detectors: guides/feature-detectors.md
           - Tiled inference: guides/tiling.md
@@ -147,6 +154,7 @@ nav:
       - geotrax visualize: reference/cli/visualize.md
       - geotrax plot: reference/cli/plot.md
       - geotrax export: reference/cli/export.md
+      - geotrax accuracy: reference/cli/accuracy.md
       - geotrax config: reference/cli/config.md
   - API reference:
       - reference/api/index.md

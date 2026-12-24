@@ -12,7 +12,7 @@ Homography estimation between two images through a [Stabilo](https://rfonod.gith
 
 ## Refinement and lens distortion
 
-`estimate_registration` refines stabilo's MAGSAC++ estimate over the whole frame and can estimate the source camera's radial distortion; the [Georeference](../../guides/georeference.md#registration-accuracy) guide explains when and why.
+`estimate_registration` refines stabilo's MAGSAC++ estimate over the whole frame and can estimate the source camera's radial distortion; the [Registration accuracy](../../guides/accuracy.md) guide explains when and why.
 
 ::: geotrax.utils.registration.PlanarModel
 

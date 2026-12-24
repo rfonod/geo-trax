@@ -33,6 +33,7 @@ geotrax batch video.mp4 -orf path/to/orthophotos --no-master  # full pipeline: e
 geotrax batch path/to/PROCESSED/                              # a whole project tree
 geotrax aggregate path/to/PROCESSED/                          # merge drones and flights into one dataset
 geotrax export path/to/DATASET/                               # GIS layers for QGIS; add --format geojson for kepler.gl
+geotrax accuracy path/to/ORTHOPHOTOS/                         # maps of how well each location is registered
 ```
 
 `--no-master` registers each video directly against the orthophoto; with per-location master frames, drop it and see the [georeference guide](guides/georeference.md#master-frames) for why they help. The flag-free project-tree commands rely on the [recommended folder layout](guides/own-data.md#folder-layout); any other layout works with explicit path flags.
@@ -42,7 +43,8 @@ geotrax export path/to/DATASET/                               # GIS layers for Q
 
 ## Where to go next
 
-- **[Guides](guides/batch.md)**: one page per pipeline stage; setting up [configuration](guides/configuration.md) and [your own data](guides/own-data.md); and topics: [detection and tracking](guides/detection-tracking.md), feature detectors, tiled inference and GPU acceleration.
+- **[How it works](guides/how-it-works.md)**: the stages, the files they exchange, one vehicle followed from pixel to map, and the terms used in the guides.
+- **[Guides](guides/batch.md)**: one page per pipeline stage; setting up [configuration](guides/configuration.md) and [your own data](guides/own-data.md); and topics: [registration accuracy](guides/accuracy.md), [detection and tracking](guides/detection-tracking.md), feature detectors, tiled inference and GPU acceleration.
 - **[Config reference](reference/config/index.md)**: every key of the pipeline config with its default, generated from the shipped file.
 - **[CLI reference](reference/cli/index.md)**: every flag of every `geotrax` subcommand and the config key it overrides.
 - **[API reference](reference/api/index.md)**: the registration, config and file helpers that the stages share.

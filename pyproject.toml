@@ -70,7 +70,7 @@ classifiers = [
     "License :: OSI Approved :: MIT License",
 ]
 dependencies = [
-    "ultralytics[extra]>=8.4.227,<9.0",  # native tiling (tile=[h, w], tile_overlap) and tracktrack recovery that follows the tile merge
+    "ultralytics[extra]>=8.4.255,<9.0",  # Ultralytics Tracker that keeps a vehicle's ID when its detected class changes
     "huggingface_hub>=0.30",
     "lapx>=0.5.10",
     "stabilo>=1.6.0",

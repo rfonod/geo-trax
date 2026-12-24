@@ -35,6 +35,11 @@ The plotting flags carry a `--plot-` prefix so that `geotrax batch` accepts them
 | Vehicle length and width distributions | georeferenced results (meters), else tracks (pixels) |
 | Speed and acceleration of one vehicle over time, instead of the distributions | `--id <vehicle ID>` and georeferenced results |
 
+<figure markdown="span">
+  [![Trajectories drawn over the orthophoto of an intersection, next to charts of speed, acceleration, vehicle counts and vehicle length per class](../images/plot/examples.webp)](../images/plot/examples.webp)
+  <figcaption>Some of the plots of the sample clip. The clip lasts five seconds, so the distributions show the format rather than typical traffic; the counts are vehicles, and the dashed lines in the speed and acceleration plots mark the quartiles. Select the image for full size.</figcaption>
+</figure>
+
 Vehicles slower than [`plotting.stationary_speed_cutoff`](../reference/config/plotting.md#plotting.stationary_speed_cutoff) km/h are left out of the speed and acceleration plots. `--plot-points` draws discrete points instead of lines, and `--plot-class-filter` hides classes by ID.
 
 ## Aggregation

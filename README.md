@@ -15,7 +15,7 @@
 
 - 🛰️ **Real-world output**: georeferenced, lane-resolved trajectories (WGS84 + local CRS) with per-vehicle speed, acceleration, and estimated dimensions, straight from raw BEV drone video.
 - 🎯 **Accurate detection**: [YOLOv8s vehicle detector](#detection-model) reaching **0.951 mAP@50**, trained on more than 19,000 annotated aerial images.
-- 🚗 **Flexible tracking**: four vehicle classes and [six selectable multi-object trackers](#tracking) (BoT-SORT, ByteTrack, OC-SORT, and more).
+- 🚗 **Flexible tracking**: four vehicle classes and [seven selectable multi-object trackers](#tracking) (BoT-SORT, ByteTrack, OC-SORT, and more).
 - ⚖️ **Drone-motion robust**: homography-based [stabilization](#stabilization) ([Stabilo](https://github.com/rfonod/stabilo)) plus orthophoto image [registration](#georeferencing) for consistent, cross-flight coordinates; both optionally CUDA-accelerated.
 - 📊 **Proven at scale**: powered the [Songdo Traffic](https://doi.org/10.5281/zenodo.13828383) dataset (roughly **700,000 trajectories** across **20 intersections**, fleet of **10 drones**; see [Real-World Deployment](#real-world-deployment-the-songdo-experiment)).
 - ⚙️ **One command, one config**: `geotrax batch` runs the whole pipeline; a single YAML drives every stage, with [four tuned presets](#configuration) included.
@@ -119,9 +119,9 @@ Run `geotrax -h` or `geotrax batch -h` for all options. The scale-up commands ab
 <summary><b>📋 Full Feature Overview</b></summary>
 
 - **Detection**: YOLOv8s on aerial BEV imagery; detects car (incl. vans), bus, truck, and motorcycle; optional per-class confidence thresholds (`extraction.class_conf`) and tiled inference on overlapping windows for footage from higher altitudes (`--tile`).
-- **Tracking**: six multi-object trackers (BoT-SORT default; see [Tracking](#tracking)); optional per-track frame-gap interpolation.
+- **Tracking**: seven multi-object trackers (BoT-SORT default; see [Tracking](#tracking)); optional per-track frame-gap interpolation.
 - **Stabilization**: homography-based trajectory correction via [Stabilo](https://github.com/rfonod/stabilo) ⚖️, tuned with [Stabilo-Optimize](https://github.com/rfonod/stabilo-optimize) 🎛️; optional CUDA acceleration (`--stab-gpu`).
-- **Georeferencing**: frame-to-orthophoto registration, refined over the whole frame by guided matching and fitted to the road surface where lane polygons are available, with optional estimation of the drone camera's lens distortion and a coverage check of every registration; outputs lat/lon, local CRS, speed, acceleration, and lane assignment per vehicle; optional CUDA acceleration (`--geo-gpu`).
+- **Georeferencing**: frame-to-orthophoto registration, refined over the whole frame by guided matching and fitted to the road surface where lane polygons are available, with optional estimation of the drone camera's lens distortion and a coverage check of every registration and an accuracy map per location (`geotrax accuracy`); outputs lat/lon, local CRS, speed, acceleration, and lane assignment per vehicle; optional CUDA acceleration (`--geo-gpu`).
 - **Visualization**: track overlays on original, stabilized, or static-reference video, in five rendering modes (incl. oriented bounding boxes).
 - **Analysis**: trajectory maps, kinematic distributions, and class/dimension charts, per-video or aggregated across drones and sessions; GIS export (GeoPackage/GeoJSON) of trajectories for QGIS, ArcGIS, or kepler.gl (`geotrax export`).
 - **Scaling & tooling**: batch-processes directory trees and aggregates multi-drone data; includes standalone utilities for end-to-end data preparation, training, evaluation, and validation.
@@ -218,7 +218,7 @@ Training and export scripts for custom YOLO detectors live in `train/`, with a S
 
 ## Tracking
 
-Six multi-object trackers from [Ultralytics](https://github.com/ultralytics/ultralytics) are available: **BoT-SORT** (`botsort`, the default), **ByteTrack** (`bytetrack`), **OC-SORT** (`ocsort`), **Deep OC-SORT** (`deepocsort`), **FastTracker** (`fasttrack`) and **TrackTrack** (`tracktrack`). Selection is config-driven, with no code changes:
+Seven multi-object trackers from [Ultralytics](https://github.com/ultralytics/ultralytics) are available: **BoT-SORT** (`botsort`, the default), **ByteTrack** (`bytetrack`), **OC-SORT** (`ocsort`), **Deep OC-SORT** (`deepocsort`), **FastTracker** (`fasttrack`), **TrackTrack** (`tracktrack`) and **Ultralytics Tracker** (`ultralytics-tracker`). Selection is config-driven, with no code changes:
 
 ```bash
 geotrax extract video.mp4 --set tracker.active=bytetrack
@@ -248,7 +248,7 @@ geotrax georeference video.mp4 -orf data/orthophotos --geo-detector sift
 
 Orthophotos are required; lane/road-section segmentations and per-location master frames are optional and improve lane assignment and robustness (see the [georeferencing guide](https://rfonod.github.io/geo-trax/guides/georeference/) and [data/README.md](data/README.md) for how to obtain them). Matching parameters live under `cfg -> georef -> matching`, kinematic filtering under `cfg -> georef -> filtering`.
 
-Since v1.8.0 each registration is refined by guided matching over the whole frame and, where it improves the fit, corrects the drone camera's radial lens distortion; since v1.9.0 it is then fitted to the features on the road, where the location has a segmentation file and the road shows enough of them. Every registration also reports how much of the frame its inliers cover and warns where the map is extrapolated. On the roads of the 20 Songdo locations, this more than halves the average registration error in the outer quarter of the frame compared with the registrations of the [paper](https://doi.org/10.1016/j.trc.2025.105205) (0.34 to 0.14 m against the orthophoto; [how it was measured](https://rfonod.github.io/geo-trax/guides/georeference/#expected-accuracy)). Positions therefore differ from earlier versions; `--no-geo-refine` restores the earlier method. See [Registration accuracy](https://rfonod.github.io/geo-trax/guides/georeference/#registration-accuracy).
+Since v1.8.0 each registration is refined by guided matching over the whole frame and, where it improves the fit, corrects the drone camera's radial lens distortion; since v1.9.0 it is then fitted to the features on the road, where the location has a segmentation file and the road shows enough of them. Every registration also reports how much of the frame its inliers cover and warns where the map is extrapolated. On the roads of the 20 Songdo locations, this more than halves the average registration error in the outer quarter of the frame compared with the registrations of the [paper](https://doi.org/10.1016/j.trc.2025.105205) (0.34 to 0.14 m against the orthophoto; [how it was measured](https://rfonod.github.io/geo-trax/guides/accuracy/#expected-accuracy)). Positions therefore differ from earlier versions; `--no-geo-refine` restores the earlier method. See [Registration accuracy](https://rfonod.github.io/geo-trax/guides/accuracy/).
 
 > ⚠️ Outside South Korea, set `georef.transformation.target_crs` to a projected CRS for your area (e.g. its UTM zone). The shipped EPSG:5186 is the Songdo one, and speeds, accelerations and dimensions are measured in it; georeferencing warns, naming the UTM zone, when it distorts distances at your site. [Your own data](https://rfonod.github.io/geo-trax/guides/own-data/) describes this and the file formats for a new location.
 
@@ -264,10 +264,10 @@ The full setup (building OpenCV with CUDA, installing geo-trax without overwriti
 
 ## Usage
 
-The `geotrax` CLI provides one subcommand per stage: `batch` (primary entry point), `extract`, `georeference`, `visualize`, `plot`, `aggregate`, `export`, and `config`. Run `geotrax <subcommand> -h` for its options (`python -m geotrax` works identically).
+The `geotrax` CLI provides one subcommand per stage: `batch` (primary entry point), `extract`, `georeference`, `visualize`, `plot`, `aggregate`, `export`, `accuracy`, and `config`. Run `geotrax <subcommand> -h` for its options (`python -m geotrax` works identically).
 
 <a id="geo-export"></a>
-The [documentation site](https://rfonod.github.io/geo-trax/) has a guide per stage, plus guides to [configuration](https://rfonod.github.io/geo-trax/guides/configuration/) and to preparing [your own data](https://rfonod.github.io/geo-trax/guides/own-data/). The stage guides have more examples, the [output file formats](https://rfonod.github.io/geo-trax/guides/extract/#outputs), the [rotated-box visualization modes](https://rfonod.github.io/geo-trax/guides/visualize/#rotated-boxes-modes-3-and-4), [master frames](https://rfonod.github.io/geo-trax/guides/georeference/#master-frames), and [how to view the GIS exports](https://rfonod.github.io/geo-trax/guides/export/#viewing-exported-files) in the browser, QGIS, or Python. The site's [CLI reference](https://rfonod.github.io/geo-trax/reference/cli/) and [config reference](https://rfonod.github.io/geo-trax/reference/config/) are generated from the code and the shipped config. See [data/README.md](data/README.md) for sample data, including a [sample GIS export](data/README.md#gis-export) of the demo clip.
+The [documentation site](https://rfonod.github.io/geo-trax/) explains [how the pipeline works](https://rfonod.github.io/geo-trax/guides/how-it-works/) and has a guide per stage, plus guides to [registration accuracy](https://rfonod.github.io/geo-trax/guides/accuracy/), to [configuration](https://rfonod.github.io/geo-trax/guides/configuration/) and to preparing [your own data](https://rfonod.github.io/geo-trax/guides/own-data/). The stage guides have more examples, the [output file formats](https://rfonod.github.io/geo-trax/guides/extract/#outputs), the [rotated-box visualization modes](https://rfonod.github.io/geo-trax/guides/visualize/#rotated-boxes-modes-3-and-4), [master frames](https://rfonod.github.io/geo-trax/guides/georeference/#master-frames), and [how to view the GIS exports](https://rfonod.github.io/geo-trax/guides/export/#viewing-exported-files) in the browser, QGIS, or Python. The site's [CLI reference](https://rfonod.github.io/geo-trax/reference/cli/) and [config reference](https://rfonod.github.io/geo-trax/reference/config/) are generated from the code and the shipped config. See [data/README.md](data/README.md) for sample data, including a [sample GIS export](data/README.md#gis-export) of the demo clip.
 
 ## Real-World Deployment: The Songdo Experiment
 
@@ -321,7 +321,7 @@ The layout below mirrors the Songdo experiment and matches the pipeline's auto-d
 │   ├── ortho_parameters.txt               # (alternative) shared params + per-location A_center.txt
 │   ├── master_frames/                     # optional; consistent reference frame per location
 │   │   ├── A.png                          #   reference frame image
-│   │   └── A.txt                          #   cached master->ortho homography
+│   │   └── A_registration.json            #   cached master->ortho registration
 │   └── segmentations/                     # optional; per-location lane/road geometry
 │       ├── A.csv                          #   lane & road-section polygons
 │       └── A.png                          #   overlay image (used for plotting only)

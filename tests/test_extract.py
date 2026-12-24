@@ -4,6 +4,7 @@
 """Tests for the pure track post-processing helpers in extract.py."""
 
 import argparse
+import inspect
 import logging
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,7 +14,10 @@ import numpy as np
 import pytest
 import torch
 import yaml
+from ultralytics.data.loaders import LoadPilAndNumpy
 from ultralytics.engine.results import Results
+from ultralytics.models.yolo.detect import DetectionPredictor
+from ultralytics.trackers.track import TRACKER_MAP, _frame_dt
 
 from geotrax.extract import (
     ClassConf,
@@ -24,13 +28,15 @@ from geotrax.extract import (
     estimate_vehicle_dimensions,
     interpolate_tracks,
     make_class_conf_callback,
+    make_frame_rate_callback,
     postprocess_tracks,
     remove_short_tracks,
     resolve_class_conf,
     resolve_detection_device,
+    resolve_max_gap,
 )
 from geotrax.utils.config_utils import load_config
-from geotrax.utils.constants import DEFAULT_TRACK_BUFFER
+from geotrax.utils.constants import DEFAULT_FRAME_RATE, DEFAULT_TRACK_BUFFER
 
 logger = logging.getLogger(__name__)
 
@@ -351,7 +357,7 @@ def test_postprocess_tracks_with_interpolation_adds_15th_column():
 
 
 def test_postprocess_tracks_falls_back_to_default_track_buffer_when_missing(caplog):
-    # tracker_params empty (e.g. active tracker config omits 'track_buffer') -> DEFAULT_TRACK_BUFFER
+    # tracker_params empty (neither 'track_buffer' nor 'max_age') -> DEFAULT_TRACK_BUFFER
     # is used instead of raising, and a warning is logged.
     tracks = np.array(
         [[0, 1, 960, 540, 100, 30, 960, 540, 100, 30, 0, 0.9],
@@ -365,8 +371,31 @@ def test_postprocess_tracks_falls_back_to_default_track_buffer_when_missing(capl
          caplog.at_level(logging.WARNING):
         result = postprocess_tracks(tracks, config, logger)
     assert mock_interp.call_args.args[2] == DEFAULT_TRACK_BUFFER
-    assert any("no 'track_buffer' parameter" in r.message for r in caplog.records)
+    assert any("no 'track_buffer' or 'max_age' parameter" in r.message for r in caplog.records)
     assert result.shape[1] == 15
+
+
+@pytest.mark.parametrize(('params', 'frame_rate', 'expected'), [
+    ({'track_buffer': 45}, 30.0, 45),
+    ({'max_age': 10.0}, 30.0, 300),
+    ({'max_age': 10.0}, 29.97, 300),
+    ({'max_age': 2.0}, 5.0, 10),
+    ({'max_age': 0.01}, 30.0, 1),
+    ({'max_age': 1.0}, 0.0, DEFAULT_FRAME_RATE),
+])
+def test_max_gap_is_how_long_the_tracker_keeps_a_lost_track(params, frame_rate, expected):
+    """In frames as given, or in seconds times the video's frame rate for a tracker with max_age."""
+    cfg = {'tracker_active': 'any', 'tracker_params': params, 'args': argparse.Namespace(source=Path('dummy.mp4'))}
+    with patch('geotrax.extract.get_video_frame_rate', return_value=frame_rate):
+        assert resolve_max_gap(cfg, logger) == expected
+
+
+@pytest.mark.parametrize(('frame_rate', 'expected'), [(59.94, 59.94), (5.0, 5.0), (0.0, DEFAULT_FRAME_RATE)])
+def test_frame_rate_callback_reaches_the_time_step_of_the_tracker(frame_rate, expected):
+    """Ultralytics takes single frames to come at 30 fps unless the dataset says otherwise."""
+    dataset = LoadPilAndNumpy(np.zeros((8, 8, 3), dtype=np.uint8))
+    make_frame_rate_callback(frame_rate)(SimpleNamespace(dataset=dataset))
+    assert _frame_dt(dataset, 0) == pytest.approx(1 / expected)
 
 
 # --- run metadata ------------------------------------------------------------------------------
@@ -601,6 +630,40 @@ def test_class_conf_callback_keeps_the_loose_detections_on_a_filtered_result():
     result = predictor.results[0]
     np.testing.assert_array_equal(result.boxes.cls.numpy(force=True), [0])
     np.testing.assert_allclose(result._loose[0].boxes.conf.numpy(force=True), [0.9, 0.3])
+
+
+def _candidates(rows):
+    return torch.tensor(rows, dtype=torch.float32), (1088, 1920)
+
+
+def test_class_conf_callback_filters_the_candidates_of_the_ultralytics_tracker():
+    predictor = _fake_predictor([[0, 0, 10, 10, 0.9, 0]])
+    predictor.results[0]._candidates = _candidates([[0, 0, 10, 10, 0.9, 0], [50, 50, 60, 60, 0.5, 2]])
+    make_class_conf_callback(ClassConf(0.25, 0.25, {2: 0.6}))(predictor)
+    rows, shape = predictor.results[0]._candidates
+    np.testing.assert_array_equal(rows[:, 5], [0])
+    assert shape == (1088, 1920)
+
+
+def test_class_conf_callback_keeps_the_candidates_on_a_filtered_result():
+    """Results indexing drops `_candidates`; without them the tracker silently skips its recovery step."""
+    predictor = _fake_predictor([[0, 0, 10, 10, 0.9, 0], [0, 0, 10, 10, 0.5, 2]])
+    predictor.results[0]._candidates = _candidates([[0, 0, 10, 10, 0.9, 0], [50, 50, 60, 60, 0.3, 0]])
+    make_class_conf_callback(ClassConf(0.25, 0.25, {2: 0.6}))(predictor)
+    result = predictor.results[0]
+    np.testing.assert_array_equal(result.boxes.cls.numpy(force=True), [0])
+    np.testing.assert_allclose(result._candidates[0][:, 4], [0.9, 0.3])
+
+
+def test_ultralytics_still_names_the_candidates_as_the_filter_expects():
+    """The attribute is private to Ultralytics; renamed, the filter would silently stop carrying it over."""
+    assert '._candidates = ' in inspect.getsource(DetectionPredictor)
+
+
+@pytest.mark.parametrize('preset', ['default', 'confident', 'lenient', 'stable'])
+def test_every_shipped_tracker_block_names_an_ultralytics_tracker(preset):
+    blocks = {k: v for k, v in load_config(preset, logger)['tracker'].items() if k != 'active'}
+    assert {block['tracker_type'] for block in blocks.values()} == set(blocks) <= set(TRACKER_MAP)
 
 
 @pytest.mark.parametrize('preset', ['default', 'confident', 'lenient', 'stable'])

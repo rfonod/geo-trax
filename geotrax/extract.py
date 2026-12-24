@@ -133,7 +133,7 @@ from ultralytics.utils.files import increment_path
 from geotrax import __version__
 from geotrax.utils.cli_utils import add_cfg_arg, add_common_args, finalize_cli_args
 from geotrax.utils.config_utils import load_config_all
-from geotrax.utils.constants import DEFAULT_TRACK_BUFFER
+from geotrax.utils.constants import DEFAULT_FRAME_RATE, DEFAULT_TRACK_BUFFER
 from geotrax.utils.file_utils import (
     atomic_output,
     build_result_path,
@@ -141,6 +141,7 @@ from geotrax.utils.file_utils import (
     convert_to_serializable,
     get_output_dir,
     get_video_dimensions,
+    get_video_frame_rate,
 )
 from geotrax.utils.logging_utils import setup_logger
 from geotrax.utils.registration import DETECTOR_CHOICES, DEVICE_CHOICES
@@ -209,12 +210,16 @@ def track_with_model(
     ahead of the tracker callback Ultralytics adds on the first ``track()`` call. The run-metadata
     ``detection`` block keeps the configured ``conf``, since the lowered value is an implementation
     detail of the per-class filter.
+
+    Ultralytics only sees single frames here, not the video, so the video's frame rate is handed to
+    it through an ``on_predict_start`` callback, for trackers that work in seconds.
     """
     reader, pbar = initialize_streams(config['main'], config['ultralytics']['imgsz'], logger)
     stabilizer = Stabilizer(**config['stabilo'])
     per_class = class_conf if class_conf is not None and class_conf.thresholds else None
 
     track_cfg = config['ultralytics']
+    model.add_callback('on_predict_start', make_frame_rate_callback(reader.get(cv2.CAP_PROP_FPS)))
     if per_class is not None:
         track_cfg = {**track_cfg, 'conf': per_class.predict_conf}
         model.add_callback('on_predict_postprocess_end', make_class_conf_callback(per_class))
@@ -415,6 +420,23 @@ def class_conf_mask(cls: np.ndarray, conf: np.ndarray, class_conf: ClassConf) ->
     return np.asarray(conf, dtype=np.float32).reshape(-1) > limits
 
 
+def make_frame_rate_callback(frame_rate: float) -> Callable[[Any], None]:
+    """Build an Ultralytics ``on_predict_start`` callback telling the predictor the video's frame rate.
+
+    Frames are passed to ``track()`` one array at a time, and Ultralytics takes the frame rate of
+    arrays to be 30. The ``ultralytics-tracker`` tracker measures the time between frames with it, for
+    its motion model and its ``max_age``; the other trackers count frames and ignore it. The callback
+    runs on every ``track()`` call, since each one builds a new dataset. Without a stated frame rate
+    ``DEFAULT_FRAME_RATE`` is used.
+    """
+    rate = frame_rate if frame_rate > 0 else DEFAULT_FRAME_RATE
+
+    def set_frame_rate(predictor: Any) -> None:
+        predictor.dataset.fps = rate
+
+    return set_frame_rate
+
+
 def make_class_conf_callback(class_conf: ClassConf) -> Callable[[Any], None]:
     """Build an Ultralytics ``on_predict_postprocess_end`` callback applying per-class thresholds.
 
@@ -430,12 +452,22 @@ def make_class_conf_callback(class_conf: ClassConf) -> Callable[[Any], None]:
     same thresholds, since a box below its class threshold would otherwise be fed back to the tracker
     as a recovered detection, and ``_loose`` is carried over to the filtered ``Results``, which
     indexing would drop, silently disabling the recovery.
+
+    The ``ultralytics-tracker`` tracker does the same with the boxes before class-aware NMS, attached
+    as ``_candidates`` (rows of box, confidence and class, plus the network input shape); they are
+    filtered and carried over alike. Ultralytics also hands this tracker detections below the detector
+    threshold, as supporting evidence for existing tracks; the filter removes those too.
     """
 
     def filter_result(result: Any) -> Any:
         loose = getattr(result, '_loose', None)
         if loose is not None:
             result._loose = (filter_result(loose[0]), *loose[1:])
+        candidates = getattr(result, '_candidates', None)
+        if candidates is not None:
+            rows = candidates[0].detach().numpy(force=True)
+            kept_rows = np.flatnonzero(class_conf_mask(rows[:, 5], rows[:, 4], class_conf))
+            result._candidates = (candidates[0][kept_rows], *candidates[1:])
         boxes = result.boxes
         if boxes is None or len(boxes) == 0:
             return result
@@ -450,6 +482,8 @@ def make_class_conf_callback(class_conf: ClassConf) -> Callable[[Any], None]:
             filtered.feats = feats[idx]
         if loose is not None:
             filtered._loose = result._loose
+        if candidates is not None:
+            filtered._candidates = result._candidates
         return filtered
 
     def filter_results(predictor: Any) -> None:
@@ -533,21 +567,34 @@ def postprocess_tracks(tracks: np.ndarray, config: dict, logger: logging.Logger)
     tracks = calculate_unique_classes(tracks)
     tracks = estimate_vehicle_dimensions(tracks, config['main'])
     if config['main']['args'].interpolate:
-        max_gap = config['main']['tracker_params'].get('track_buffer')
-        if max_gap is None:
-            max_gap = DEFAULT_TRACK_BUFFER
-            logger.warning(
-                f"Active tracker '{config['main'].get('tracker_active')}' has no 'track_buffer' "
-                f"parameter; falling back to a max interpolation gap of {max_gap} frames."
-            )
-        tracks = interpolate_tracks(tracks, logger, max_gap)
+        tracks = interpolate_tracks(tracks, logger, resolve_max_gap(config['main'], logger))
     return tracks
+
+
+def resolve_max_gap(config: dict, logger: logging.Logger) -> int:
+    """Return the longest frame gap to interpolate: how long the active tracker keeps a lost track.
+
+    That is ``track_buffer``, in frames, or for a tracker that works in seconds ``max_age`` times the
+    video's frame rate. A tracker block with neither falls back to ``DEFAULT_TRACK_BUFFER`` with a
+    warning.
+    """
+    params = config['tracker_params']
+    if params.get('track_buffer') is not None:
+        return params['track_buffer']
+    if params.get('max_age') is not None:
+        frame_rate = get_video_frame_rate(config['args'].source)
+        return max(1, round(params['max_age'] * (frame_rate if frame_rate > 0 else DEFAULT_FRAME_RATE)))
+    logger.warning(
+        f"Active tracker '{config.get('tracker_active')}' has no 'track_buffer' or 'max_age' "
+        f"parameter; falling back to a max interpolation gap of {DEFAULT_TRACK_BUFFER} frames."
+    )
+    return DEFAULT_TRACK_BUFFER
 
 
 def interpolate_tracks(tracks: np.ndarray, logger: logging.Logger, max_gap: int) -> np.ndarray:
     """Fill per-track frame-id gaps via linear interpolation; appends is_interpolated flag column.
 
-    Gaps larger than max_gap (the active tracker's track_buffer) are left unfilled, since the
+    Gaps larger than max_gap (see ``resolve_max_gap``) are left unfilled, since the
     tracker itself would not persist a lost track's ID across a longer occlusion — a wider gap
     signals ID reuse for an unrelated detection rather than a genuine, bridgeable occlusion.
     """
@@ -582,7 +629,10 @@ def interpolate_tracks(tracks: np.ndarray, logger: logging.Logger, max_gap: int)
     tracks = np.concatenate([tracks, is_interp_col], axis=1)
 
     if skipped_gaps > 0:
-        logger.warning(f"Skipped {skipped_gaps} frame gap(s) exceeding the tracker's track_buffer ({max_gap} frames); left unfilled.")
+        logger.warning(
+            f'Skipped {skipped_gaps} frame gap(s) longer than the tracker keeps a lost track '
+            f'({max_gap} frames); left unfilled.'
+        )
 
     if interpolated_rows:
         interp_arr = np.array(interpolated_rows, dtype=tracks.dtype)

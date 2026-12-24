@@ -12,8 +12,8 @@ by evaluating trajectory length distributions and missing frame patterns. It pro
 tracking results from multiple videos, computes statistical metrics (including pairwise
 KL divergence), and generates visualizations to highlight differences between algorithms.
 
-By default it compares the six trackers geo-trax ships with (BoT-SORT, ByteTrack, OC-SORT,
-Deep OC-SORT, FastTracker, TrackTrack), but any tracker name is accepted as long as a
+By default it compares the seven trackers geo-trax ships with (BoT-SORT, ByteTrack, OC-SORT,
+Deep OC-SORT, FastTracker, TrackTrack, Ultralytics Tracker), but any tracker name is accepted as long as a
 matching results folder exists.
 
 Usage:
@@ -24,7 +24,7 @@ Arguments:
 
 Options:
     -h, --help               : Show this help message and exit.
-    --trackers NAME ...      : Tracker names to compare (default: the six geo-trax trackers).
+    --trackers NAME ...      : Tracker names to compare (default: the seven geo-trax trackers).
                                Each name must have a matching `results_<name>/` subfolder;
                                names without one are skipped. At least two must remain.
     --show                   : Display the generated plots interactively.
@@ -75,6 +75,7 @@ TRACKER_DISPLAY_NAMES = {
     "deepocsort": "Deep OC-SORT",
     "fasttrack": "FastTracker",
     "tracktrack": "TrackTrack",
+    "ultralytics-tracker": "Ultralytics Tracker",
 }
 DEFAULT_TRACKERS = list(TRACKER_DISPLAY_NAMES)
 
@@ -86,8 +87,9 @@ TRACKER_COLORS = {
     "deepocsort": "#9467BD",  # purple
     "fasttrack": "#D62728",  # red
     "tracktrack": "#17BECF",  # cyan
+    "ultralytics-tracker": "#E377C2",  # pink
 }
-FALLBACK_COLORS = ["#8C564B", "#BCBD22", "#7F7F7F", "#E377C2", "#1F77B4", "#FF7F0E"]
+FALLBACK_COLORS = ["#8C564B", "#BCBD22", "#7F7F7F", "#1F77B4", "#FF7F0E"]
 
 
 def display_name(tracker: str) -> str:
