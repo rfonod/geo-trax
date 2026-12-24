@@ -36,6 +36,8 @@ Where each stage writes its results, how they are written safely, and small help
 
 ::: geotrax.utils.file_utils.get_video_dimensions
 
+::: geotrax.utils.file_utils.get_video_frame_rate
+
 ::: geotrax.utils.file_utils.get_keyframe_times
 
 ::: geotrax.utils.file_utils.determine_suffix_and_fourcc

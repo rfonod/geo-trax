@@ -16,3 +16,6 @@ SPEED_THRESHOLD_ALERT = 90  # speed [km/h]
 
 # Fallback when the active tracker's config block omits a value
 DEFAULT_TRACK_BUFFER = 30  # frames
+
+# Fallback for videos that do not state their frame rate; Ultralytics assumes the same value
+DEFAULT_FRAME_RATE = 30  # frames per second

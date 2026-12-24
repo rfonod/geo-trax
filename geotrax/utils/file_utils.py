@@ -389,6 +389,21 @@ def get_video_dimensions(video_path: Path) -> tuple[int, int]:
     return frame_w, frame_h
 
 
+def get_video_frame_rate(video_path: Path) -> float:
+    """Return the frame rate of a video.
+
+    Args:
+        video_path: Video file.
+
+    Returns:
+        Frames per second; `0.0` if OpenCV cannot open the file or the video does not state it.
+    """
+    reader = cv2.VideoCapture(str(video_path))
+    frame_rate = float(reader.get(cv2.CAP_PROP_FPS))
+    reader.release()
+    return frame_rate
+
+
 def check_if_results_exist(
     file: Path,
     result_type: str,

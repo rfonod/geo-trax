@@ -15,7 +15,7 @@
 
 - 🛰️ **Real-world output**: georeferenced, lane-resolved trajectories (WGS84 + local CRS) with per-vehicle speed, acceleration, and estimated dimensions, straight from raw BEV drone video.
 - 🎯 **Accurate detection**: [YOLOv8s vehicle detector](#detection-model) reaching **0.951 mAP@50**, trained on more than 19,000 annotated aerial images.
-- 🚗 **Flexible tracking**: four vehicle classes and [six selectable multi-object trackers](#tracking) (BoT-SORT, ByteTrack, OC-SORT, and more).
+- 🚗 **Flexible tracking**: four vehicle classes and [seven selectable multi-object trackers](#tracking) (BoT-SORT, ByteTrack, OC-SORT, and more).
 - ⚖️ **Drone-motion robust**: homography-based [stabilization](#stabilization) ([Stabilo](https://github.com/rfonod/stabilo)) plus orthophoto image [registration](#georeferencing) for consistent, cross-flight coordinates; both optionally CUDA-accelerated.
 - 📊 **Proven at scale**: powered the [Songdo Traffic](https://doi.org/10.5281/zenodo.13828383) dataset (roughly **700,000 trajectories** across **20 intersections**, fleet of **10 drones**; see [Real-World Deployment](#real-world-deployment-the-songdo-experiment)).
 - ⚙️ **One command, one config**: `geotrax batch` runs the whole pipeline; a single YAML drives every stage, with [four tuned presets](#configuration) included.
@@ -119,7 +119,7 @@ Run `geotrax -h` or `geotrax batch -h` for all options. The scale-up commands ab
 <summary><b>📋 Full Feature Overview</b></summary>
 
 - **Detection**: YOLOv8s on aerial BEV imagery; detects car (incl. vans), bus, truck, and motorcycle; optional per-class confidence thresholds (`extraction.class_conf`) and tiled inference on overlapping windows for footage from higher altitudes (`--tile`).
-- **Tracking**: six multi-object trackers (BoT-SORT default; see [Tracking](#tracking)); optional per-track frame-gap interpolation.
+- **Tracking**: seven multi-object trackers (BoT-SORT default; see [Tracking](#tracking)); optional per-track frame-gap interpolation.
 - **Stabilization**: homography-based trajectory correction via [Stabilo](https://github.com/rfonod/stabilo) ⚖️, tuned with [Stabilo-Optimize](https://github.com/rfonod/stabilo-optimize) 🎛️; optional CUDA acceleration (`--stab-gpu`).
 - **Georeferencing**: frame-to-orthophoto registration, refined over the whole frame by guided matching and fitted to the road surface where lane polygons are available, with optional estimation of the drone camera's lens distortion and a coverage check of every registration and an accuracy map per location (`geotrax accuracy`); outputs lat/lon, local CRS, speed, acceleration, and lane assignment per vehicle; optional CUDA acceleration (`--geo-gpu`).
 - **Visualization**: track overlays on original, stabilized, or static-reference video, in five rendering modes (incl. oriented bounding boxes).
@@ -218,7 +218,7 @@ Training and export scripts for custom YOLO detectors live in `train/`, with a S
 
 ## Tracking
 
-Six multi-object trackers from [Ultralytics](https://github.com/ultralytics/ultralytics) are available: **BoT-SORT** (`botsort`, the default), **ByteTrack** (`bytetrack`), **OC-SORT** (`ocsort`), **Deep OC-SORT** (`deepocsort`), **FastTracker** (`fasttrack`) and **TrackTrack** (`tracktrack`). Selection is config-driven, with no code changes:
+Seven multi-object trackers from [Ultralytics](https://github.com/ultralytics/ultralytics) are available: **BoT-SORT** (`botsort`, the default), **ByteTrack** (`bytetrack`), **OC-SORT** (`ocsort`), **Deep OC-SORT** (`deepocsort`), **FastTracker** (`fasttrack`), **TrackTrack** (`tracktrack`) and **Ultralytics Tracker** (`ultralytics-tracker`). Selection is config-driven, with no code changes:
 
 ```bash
 geotrax extract video.mp4 --set tracker.active=bytetrack

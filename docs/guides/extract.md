@@ -68,7 +68,7 @@ One row per vehicle per frame (`<stem><tracks_postfix>.txt`):
   <figcaption>A turning car of the sample clip. Its detection box measures 66 × 56 px, the car itself about 67 × 33 px. For a moving vehicle, length and width are therefore estimated only from frames in which it drives nearly parallel to an edge of the frame, where the box fits it.</figcaption>
 </figure>
 
-With `--interpolate`, gaps longer than the active tracker's `track_buffer` are left unfilled, since the tracker would not have kept a lost track's ID across a longer occlusion.
+With `--interpolate`, gaps longer than the active tracker keeps a lost track (its `track_buffer` in frames, or `max_age` in seconds) are left unfilled, since the tracker would not have kept the ID across a longer occlusion.
 
 Each track has a single class, chosen by a confidence-weighted vote over its detections, so a track can hold rows whose own detection was another class.
 

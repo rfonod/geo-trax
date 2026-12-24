@@ -136,7 +136,7 @@ def test_presets_ship_tiling_off_and_no_sahi_block(preset):
 
 
 @pytest.mark.parametrize(
-    'tracker', ['botsort', 'bytetrack', 'ocsort', 'deepocsort', 'fasttrack', 'tracktrack']
+    'tracker', ['botsort', 'bytetrack', 'ocsort', 'deepocsort', 'fasttrack', 'tracktrack', 'ultralytics-tracker']
 )
 def test_unified_config_contains_all_tracker_blocks(tracker):
     full = load_config('default', logger)
