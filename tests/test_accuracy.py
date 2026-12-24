@@ -5,6 +5,7 @@
 
 import json
 import logging
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -157,7 +158,7 @@ def test_a_location_with_a_replaced_image_fails_without_stopping_the_others(tmp_
     with caplog.at_level(logging.ERROR), pytest.raises(SystemExit) as error:
         _run(tmp_path)
     assert error.value.code == 1
-    assert f"{replaced}' has changed since" in caplog.text
+    assert f"{Path(replaced)}' has changed since" in caplog.text
     assert list(_table(tmp_path / 'master_frames' / 'results').index) == ['B']
 
 
