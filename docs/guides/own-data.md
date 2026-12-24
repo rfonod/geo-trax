@@ -27,7 +27,7 @@ project/
     ├── A.png                  # orthophoto of location A
     ├── A.txt                  # its georeferencing (or A.tif)
     ├── master_frames/
-    │   └── A.png              # master frame (geo-trax adds its cache, A.txt)
+    │   └── A.png              # master frame (geo-trax adds its cache, A_registration.json)
     └── segmentations/
         ├── A.csv              # lane polygons
         └── A.png              # lane overlay, used by plots only
@@ -99,7 +99,7 @@ A master frame is one fixed frame per location that every video at that location
 
     [`tools/find_master_frames.py`](https://github.com/rfonod/geo-trax/blob/main/tools/find_master_frames.py) picks the best frame per location from the flight logs instead. The `tools/` scripts are in the source repository, not in the PyPI package, so clone the repository to use them.
 
-On first use geo-trax registers the master frame against the orthophoto and caches the result as `master_frames/A.txt`, so that folder must be writable.
+On first use geo-trax registers the master frame against the orthophoto and caches the result as `master_frames/A_registration.json`, so that folder must be writable. [`geotrax accuracy`](georeference.md#accuracy-report) then maps which parts of the road are well registered, which helps to judge a new master frame.
 
 ## Lane segmentation
 

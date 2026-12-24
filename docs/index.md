@@ -33,6 +33,7 @@ geotrax batch video.mp4 -orf path/to/orthophotos --no-master  # full pipeline: e
 geotrax batch path/to/PROCESSED/                              # a whole project tree
 geotrax aggregate path/to/PROCESSED/                          # merge drones and flights into one dataset
 geotrax export path/to/DATASET/                               # GIS layers for QGIS; add --format geojson for kepler.gl
+geotrax accuracy path/to/ORTHOPHOTOS/                         # maps of how well each location is registered
 ```
 
 `--no-master` registers each video directly against the orthophoto; with per-location master frames, drop it and see the [georeference guide](guides/georeference.md#master-frames) for why they help. The flag-free project-tree commands rely on the [recommended folder layout](guides/own-data.md#folder-layout); any other layout works with explicit path flags.

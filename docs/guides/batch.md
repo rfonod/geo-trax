@@ -7,7 +7,7 @@
 3. **Visualize**: annotated videos ([guide](visualize.md)).
 4. **Plot**: trajectory and distribution plots ([guide](plot.md)).
 
-[Aggregate](aggregate.md) and [export](export.md) are not part of `batch`; run them afterwards on the finished tree.
+[Aggregate](aggregate.md) and [export](export.md) are not part of `batch`; run them afterwards on the finished tree. The [accuracy report](georeference.md#accuracy-report), which maps how well each location is registered, is a separate command too.
 
 ## Examples
 

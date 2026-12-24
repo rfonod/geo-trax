@@ -147,6 +147,7 @@ nav:
       - geotrax visualize: reference/cli/visualize.md
       - geotrax plot: reference/cli/plot.md
       - geotrax export: reference/cli/export.md
+      - geotrax accuracy: reference/cli/accuracy.md
       - geotrax config: reference/cli/config.md
   - API reference:
       - reference/api/index.md

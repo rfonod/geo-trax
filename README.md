@@ -121,7 +121,7 @@ Run `geotrax -h` or `geotrax batch -h` for all options. The scale-up commands ab
 - **Detection**: YOLOv8s on aerial BEV imagery; detects car (incl. vans), bus, truck, and motorcycle; optional per-class confidence thresholds (`extraction.class_conf`) and tiled inference on overlapping windows for footage from higher altitudes (`--tile`).
 - **Tracking**: six multi-object trackers (BoT-SORT default; see [Tracking](#tracking)); optional per-track frame-gap interpolation.
 - **Stabilization**: homography-based trajectory correction via [Stabilo](https://github.com/rfonod/stabilo) ⚖️, tuned with [Stabilo-Optimize](https://github.com/rfonod/stabilo-optimize) 🎛️; optional CUDA acceleration (`--stab-gpu`).
-- **Georeferencing**: frame-to-orthophoto registration, refined over the whole frame by guided matching and fitted to the road surface where lane polygons are available, with optional estimation of the drone camera's lens distortion and a coverage check of every registration; outputs lat/lon, local CRS, speed, acceleration, and lane assignment per vehicle; optional CUDA acceleration (`--geo-gpu`).
+- **Georeferencing**: frame-to-orthophoto registration, refined over the whole frame by guided matching and fitted to the road surface where lane polygons are available, with optional estimation of the drone camera's lens distortion and a coverage check of every registration and an accuracy map per location (`geotrax accuracy`); outputs lat/lon, local CRS, speed, acceleration, and lane assignment per vehicle; optional CUDA acceleration (`--geo-gpu`).
 - **Visualization**: track overlays on original, stabilized, or static-reference video, in five rendering modes (incl. oriented bounding boxes).
 - **Analysis**: trajectory maps, kinematic distributions, and class/dimension charts, per-video or aggregated across drones and sessions; GIS export (GeoPackage/GeoJSON) of trajectories for QGIS, ArcGIS, or kepler.gl (`geotrax export`).
 - **Scaling & tooling**: batch-processes directory trees and aggregates multi-drone data; includes standalone utilities for end-to-end data preparation, training, evaluation, and validation.
@@ -264,7 +264,7 @@ The full setup (building OpenCV with CUDA, installing geo-trax without overwriti
 
 ## Usage
 
-The `geotrax` CLI provides one subcommand per stage: `batch` (primary entry point), `extract`, `georeference`, `visualize`, `plot`, `aggregate`, `export`, and `config`. Run `geotrax <subcommand> -h` for its options (`python -m geotrax` works identically).
+The `geotrax` CLI provides one subcommand per stage: `batch` (primary entry point), `extract`, `georeference`, `visualize`, `plot`, `aggregate`, `export`, `accuracy`, and `config`. Run `geotrax <subcommand> -h` for its options (`python -m geotrax` works identically).
 
 <a id="geo-export"></a>
 The [documentation site](https://rfonod.github.io/geo-trax/) has a guide per stage, plus guides to [configuration](https://rfonod.github.io/geo-trax/guides/configuration/) and to preparing [your own data](https://rfonod.github.io/geo-trax/guides/own-data/). The stage guides have more examples, the [output file formats](https://rfonod.github.io/geo-trax/guides/extract/#outputs), the [rotated-box visualization modes](https://rfonod.github.io/geo-trax/guides/visualize/#rotated-boxes-modes-3-and-4), [master frames](https://rfonod.github.io/geo-trax/guides/georeference/#master-frames), and [how to view the GIS exports](https://rfonod.github.io/geo-trax/guides/export/#viewing-exported-files) in the browser, QGIS, or Python. The site's [CLI reference](https://rfonod.github.io/geo-trax/reference/cli/) and [config reference](https://rfonod.github.io/geo-trax/reference/config/) are generated from the code and the shipped config. See [data/README.md](data/README.md) for sample data, including a [sample GIS export](data/README.md#gis-export) of the demo clip.
@@ -321,7 +321,7 @@ The layout below mirrors the Songdo experiment and matches the pipeline's auto-d
 │   ├── ortho_parameters.txt               # (alternative) shared params + per-location A_center.txt
 │   ├── master_frames/                     # optional; consistent reference frame per location
 │   │   ├── A.png                          #   reference frame image
-│   │   └── A.txt                          #   cached master->ortho homography
+│   │   └── A_registration.json            #   cached master->ortho registration
 │   └── segmentations/                     # optional; per-location lane/road geometry
 │       ├── A.csv                          #   lane & road-section polygons
 │       └── A.png                          #   overlay image (used for plotting only)

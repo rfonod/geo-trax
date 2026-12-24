@@ -131,6 +131,42 @@ Every registration reports where its inliers lie, at INFO level, and warns when 
 
 After the tracks are mapped, the share of track points farther than [`max_distance_m`](../reference/config/georef.md#georef.coverage.max_distance_m) from the nearest inlier of each registration is reported too, with a warning above [`warn_far_share`](../reference/config/georef.md#georef.coverage.warn_far_share). Those points are extrapolated. Warnings are issued once per registration and location in a run. When they appear, refinement is the first remedy; if the master frame itself does not show the approaches the videos cover, choose another one ([Your own data](own-data.md#master-frames)). A master → orthophoto homography read from a cache written before v1.8.0 carries no inliers, so its coverage of the tracks is not checked.
 
+### Accuracy report
+
+`geotrax accuracy` shows, per location, which parts of the road the master → orthophoto registration pins down well and which it extrapolates. It reads the cached registrations (`<location>_registration.json`), so it takes about a second or two per location and registers nothing again:
+
+```bash
+# Every location of a project with the default folder layout
+geotrax accuracy path/to/ORTHOPHOTOS
+
+# One location, with the other files in folders of their own
+geotrax accuracy path/to/master_frames/A_registration.json -orf path/to/orthophotos -osf path/to/segmentations
+```
+
+<figure markdown="span">
+  [![Accuracy report of the sample location: the orthophoto with the inliers as orange dots and the visible road colored by its distance to the nearest inlier, next to a table with the share of the road per distance class](../images/georeference/accuracy_report.webp)](../images/georeference/accuracy_report.webp)
+  <figcaption>The report of the sample location U. Select the image for full size.</figcaption>
+</figure>
+
+The map shows the part of the orthophoto that the master frame covers, colored by the distance to the nearest inlier: strongly on the road (the area of the lane polygons, widened by [`road_margin_m`](../reference/config/georef.md#georef.refinement.road_margin_m)), and pale elsewhere, such as the middle of an intersection without lane polygons. The shares count the road only. Without a segmentation file, they count the whole visible frame.
+
+Next to each distance class stands a typical offset. It is **not measured at your location**: it is the median offset found at the 20 Songdo locations on road features held out from the fit, for registrations fitted to half of the features, with and without the road features of whole parts of the frame:
+
+| Distance to the nearest inlier | 0–5 m | 5–10 m | 10–25 m | 25–50 m | over 50 m |
+|---|---|---|---|---|---|
+| Median offset | 0.04 m | 0.06 m | 0.14 m | 0.30 m | 0.56 m |
+
+The offset grew from class to class at every location, but its size varied: at 25–50 m, for example, the medians of the single locations ranged from 0.18 to 0.57 m, and the last class rests on few samples from three locations. The Songdo orthophotos have a resolution of 0.03 m per pixel; expect larger offsets with a coarser one. Read the numbers as an order of magnitude, and the map as a guide to where positions deserve less trust.
+
+The reports go to `results/` next to the registrations (`--output-folder` changes it):
+
+- `<location>_accuracy.png`: the map.
+- `registration_accuracy.csv`: one row per location, with the inliers and the share of them on the road, their RMS residual in metres, `k1` and `k2`, the two shares of the [coverage check](#coverage-check), the share of the road per distance class, the largest distance, and which fit was used. The RMS residual tells how closely the inliers fit, not how large the error is away from them.
+
+A location is warned about when more than [`warn_far_share`](../reference/config/georef.md#georef.coverage.warn_far_share) of its road is farther than [`max_distance_m`](../reference/config/georef.md#georef.coverage.max_distance_m) from any inlier. The remedies are those of the coverage check.
+
+The report covers the master → orthophoto step, which all videos of a location share. Each video adds its own reference → master registration, whose coverage `geotrax georeference` logs. Registrations made with `--no-geo-refine` or `--no-master` are not cached with their inliers and cannot be reported on, and a registration whose orthophoto or master frame has been replaced since is refused until `geotrax georeference` renews it.
+
 ### Expected accuracy
 
 #### Against the orthophoto

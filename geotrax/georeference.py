@@ -623,10 +623,8 @@ def get_road_region(ortho_segmentation: pd.DataFrame, config: dict, ortho_params
     """
     Build the area whose features the refined registrations are fitted to, from the lane polygons.
 
-    The polygons are merged and widened by cfg -> georef -> refinement -> road_margin_m. Returns None,
-    which fits all features, when refinement or road_only is off, or the location has no
-    segmentation file. The margin is converted to orthophoto pixels in target_crs, so the CRS setup
-    is checked here first, before any registration runs.
+    Returns None, which fits all features, when refinement or road_only is off, or the location has
+    no segmentation file; otherwise the area of build_road_region.
     """
     refinement = config.get('refinement') or {}
     if not refinement.get('enabled', False) or not refinement.get('road_only', False):
@@ -635,6 +633,17 @@ def get_road_region(ortho_segmentation: pd.DataFrame, config: dict, ortho_params
         logger.info("Without a segmentation file, the registrations are fitted to all features rather than to those "
                     "on the road.")
         return None
+    return build_road_region(ortho_segmentation, config, ortho_params, location_id, logger)
+
+
+def build_road_region(ortho_segmentation: pd.DataFrame, config: dict, ortho_params: tuple, location_id: str,
+                      logger: logging.Logger) -> RoadRegion:
+    """
+    Merge the lane polygons and widen them by cfg -> georef -> refinement -> road_margin_m.
+
+    The margin is converted to orthophoto pixels in target_crs, so the CRS setup is checked here
+    first, before any registration runs.
+    """
     polygons = shapely.make_valid(ortho_segmentation.apply(create_polygon, axis=1).to_numpy())
     area = shapely.union_all(polygons)
     centre = np.array([area.centroid.x, area.centroid.y])
@@ -643,7 +652,7 @@ def get_road_region(ortho_segmentation: pd.DataFrame, config: dict, ortho_params
     check_crs(*ortho2geo(probe[:, 0], probe[:, 1], ortho_params), source_crs, target_crs, location_id, logger)
     local = np.column_stack(ortho2local(probe[:, 0], probe[:, 1], ortho_params, source_crs, target_crs))
     metres_per_px = np.sqrt(abs(np.linalg.det(local[1:] - local[0])))
-    region = area.buffer(refinement['road_margin_m'] / metres_per_px)
+    region = area.buffer(config['refinement']['road_margin_m'] / metres_per_px)
     shapely.prepare(region)
     digest = hashlib.sha256(ortho_segmentation.to_csv(index=False).encode()).hexdigest()
     return RoadRegion(region, digest)
