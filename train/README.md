@@ -185,10 +185,7 @@ The training script integrates with [Comet ML](https://www.comet.com/) for exper
 
 ### Setup
 
-1. **Install Comet ML** (already included in the `dev` extras):
-   ```bash
-   python -m pip install comet_ml
-   ```
+1. **Install geo-trax** as described in [Prerequisites](#prerequisites); Comet ML is one of its dependencies.
 
 2. **Set your Comet API key** as an environment variable:
    ```bash

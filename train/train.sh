@@ -180,10 +180,7 @@ if [ $check_resources == "0" ]; then
         device=0
     else
         device="0,$(seq -s, 1 $(($arg_gpus-1)))"
-        # check if the last character of device is a comma, if yes, remove it
-        if [ "${device: -1}" == "," ]; then
-            device=${device::-1}
-        fi
+        device=${device%,}  # seq ends the list with a comma on macOS
     fi
 fi
 
@@ -191,11 +188,13 @@ fi
 # Derived variables
 #-------------------------------------------------------------------------------
 run_name=${model}/${experiment}
+project="$PWD/projects/${dataset}"  # absolute: Ultralytics puts a relative project under its own runs folder
 model_yaml="${model}.yaml"
 cfg_file="projects/${dataset}/${run_name}/cfg.yaml"
 data_file="projects/${dataset}/${run_name}/data.yaml"
 
 export COMET_DISABLE_AUTO_LOGGING=1
+export COMET_PROJECT_NAME="${COMET_PROJECT_NAME:-projects/${dataset}}"
 
 #-------------------------------------------------------------------------------
 # Test resources
@@ -239,41 +238,41 @@ echo -e "\nRunning: projects/$dataset/$run_name\n"
 # 1) train command
 if [ "$arg_resume" == "1" ]; then
     echo -e "Resuming training...\n"
-    cmd_train="yolo cfg=${cfg_file} mode=train model=${weights_resume} data=${data_file} device=${device} project=projects/${dataset} name=${run_name}/train resume"
+    cmd_train=(yolo "cfg=${cfg_file}" mode=train "model=${weights_resume}" "data=${data_file}" "device=${device}" "project=${project}" "name=${run_name}/train" resume)
 else
     echo -e "Starting training...\n"
     if [ "$arg_fine_tune" == "0" ]; then
-        cmd_train="yolo cfg=${cfg_file} mode=train model=${model_yaml} pretrained=${weights} data=${data_file} device=${device} project=projects/${dataset} name=${run_name}/train"
+        cmd_train=(yolo "cfg=${cfg_file}" mode=train "model=${model_yaml}" "pretrained=${weights}" "data=${data_file}" "device=${device}" "project=${project}" "name=${run_name}/train")
     else
-        cmd_train="yolo cfg=${cfg_file} mode=train model=${weights} data=${data_file} device=${device} project=projects/${dataset} name=${run_name}/train"
+        cmd_train=(yolo "cfg=${cfg_file}" mode=train "model=${weights}" "data=${data_file}" "device=${device}" "project=${project}" "name=${run_name}/train")
     fi
 fi  
 
 # 2) validation command for test set
-cmd_test="yolo cfg=${cfg_file} mode=val split=test model=${weights_best} data=${data_file} device=${device::1} project=projects/${dataset} name=${run_name}/test"
+cmd_test=(yolo "cfg=${cfg_file}" mode=val split=test "model=${weights_best}" "data=${data_file}" "device=${device::1}" "project=${project}" "name=${run_name}/test")
 
 # 3) validation command for test set (eval as single-class)
-cmd_test_sc="yolo cfg=${cfg_file} mode=val split=test model=${weights_best} data=${data_file} device=${device::1} project=projects/${dataset} name=${run_name}/test-sc single_cls"
+cmd_test_sc=(yolo "cfg=${cfg_file}" mode=val split=test "model=${weights_best}" "data=${data_file}" "device=${device::1}" "project=${project}" "name=${run_name}/test-sc" single_cls)
 
 #-------------------------------------------------------------------------------
 # Run commands
 #-------------------------------------------------------------------------------
 
 if [ "$arg_debug_mode" == "1" ]; then
-    echo -e "$cmd_train\n"
-    echo -e "$cmd_test\n"
-    echo -e "$cmd_test_sc\n"
+    echo -e "${cmd_train[*]}\n"
+    echo -e "${cmd_test[*]}\n"
+    echo -e "${cmd_test_sc[*]}\n"
 else
     mkdir -p "projects/${dataset}/${run_name}"
-    echo -e "$cmd_train\n" > projects/${dataset}/${run_name}/commands.txt
+    echo -e "${cmd_train[*]}\n" > projects/${dataset}/${run_name}/commands.txt
     # Validate only weights this run produced: after a failed training, best.pt is missing or left
     # over from an earlier (or partial) run, and the exit code must report the failure (e.g. to SLURM)
-    $cmd_train || { rc=$?; echo -e "\nTraining failed (exit code $rc); skipping the test validations."; exit $rc; }
-    echo -e "$cmd_test\n" | tee -a projects/${dataset}/${run_name}/commands.txt
-    $cmd_test
+    "${cmd_train[@]}" || { rc=$?; echo -e "\nTraining failed (exit code $rc); skipping the test validations."; exit $rc; }
+    echo -e "${cmd_test[*]}\n" | tee -a projects/${dataset}/${run_name}/commands.txt
+    "${cmd_test[@]}"
     rc_test=$?
-    echo -e "$cmd_test_sc\n" | tee -a projects/${dataset}/${run_name}/commands.txt
-    $cmd_test_sc
+    echo -e "${cmd_test_sc[*]}\n" | tee -a projects/${dataset}/${run_name}/commands.txt
+    "${cmd_test_sc[@]}"
     rc_test_sc=$?
     exit $(( rc_test != 0 ? rc_test : rc_test_sc ))
 fi
