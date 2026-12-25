@@ -294,6 +294,27 @@ def test_set_override_type_checks_an_integer_keyed_leaf():
         apply_cli_overrides(cfg, ['tau_c.0=not-a-number'], None, logger)
 
 
+# --- values that YAML reads differently than meant -----------------------------
+
+def test_scientific_notation_without_a_decimal_point_is_a_number(tmp_path):
+    """YAML 1.1 reads 1e-8 as a string, which failed inside the stage that computes with it."""
+    path = tmp_path / 'c.yaml'
+    path.write_text('georef: {matching: {rsift_eps: 1e-8}}\nultralytics: {conf: 2E-1, name: 1e-3}\n')
+    cfg = load_config(path, logger)
+    assert cfg['georef']['matching']['rsift_eps'] == 1e-8
+    assert cfg['ultralytics']['conf'] == 0.2
+    assert cfg['ultralytics']['name'] == '1e-3'
+
+
+def test_a_null_output_setting_takes_the_default(tmp_path, caplog):
+    path = tmp_path / 'c.yaml'
+    path.write_text("output: {folder: null, stab_transform_postfix: null, tracks_postfix: ''}\n")
+    for _ in range(2):
+        cfg = load_config(path, logger)
+    assert cfg['output'] == load_config('default', logger)['output']
+    assert caplog.text.count('output -> folder is null') + caplog.text.count("'output -> folder' is null") == 1
+
+
 # --- malformed configs fail fast ---------------------------------------------
 
 @pytest.mark.parametrize('content', ['', 'a: [1,\nb: }{\n', '- just\n- a list\n'])
@@ -512,3 +533,21 @@ def test_load_config_does_not_share_state_between_loads(tmp_path):
 @pytest.mark.parametrize('preset', ['default', 'confident', 'lenient', 'stable'])
 def test_load_config_leaves_the_complete_presets_unchanged(preset):
     assert load_config(preset, logger) == _bundled(preset)
+
+
+# --- config file encoding ----------------------------------------------------
+
+@pytest.mark.parametrize('encoding', ['utf-8', 'utf-8-sig', 'utf-16'])
+def test_a_config_with_a_non_ascii_path_loads_under_any_locale(tmp_path, monkeypatch, encoding):
+    """The file is decoded as YAML prescribes, not with the locale's encoding (cp1252 on Windows)."""
+    path = tmp_path / 'c.yaml'
+    path.write_bytes('input:\n  ortho_folder: /donn\xe9es/Z\xfcrich\n'.encode(encoding))
+    assert load_config(path, logger)['input']['ortho_folder'] == '/donn\xe9es/Z\xfcrich'
+
+
+def test_a_config_in_another_encoding_exits_with_a_message(tmp_path, caplog):
+    path = tmp_path / 'c.yaml'
+    path.write_bytes('input:\n  ortho_folder: /donn\xe9es\n'.encode('cp1252'))
+    with pytest.raises(SystemExit):
+        load_config(path, logger)
+    assert 'not valid YAML' in caplog.text

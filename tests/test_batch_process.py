@@ -16,20 +16,23 @@ from geotrax.batch_process import (
     MissingInputError,
     filter_files_to_process,
     handle_existing_results,
+    parse_cli_args,
     process_file,
     process_input,
     should_process_file,
 )
+from geotrax.utils.file_utils import determine_suffix_and_fourcc
 
 logger = logging.getLogger(__name__)
 
 
-def _args(overwrite=False, yes=False, folders_exclude=None, exclude_patterns=None):
+def _args(overwrite=False, yes=False, folders_exclude=None, exclude_patterns=None, dry_run=False):
     return argparse.Namespace(
         overwrite=overwrite,
         yes=yes,
         folders_exclude=folders_exclude or [],
         exclude_patterns=exclude_patterns,
+        dry_run=dry_run,
     )
 
 
@@ -86,6 +89,36 @@ def test_handle_existing_results_exists_overwrite_prompts(user_input, expected):
             Path('v.mp4'), _args(overwrite=True, yes=False), logger, exists=True, action='extract'
         )
     assert result is expected
+
+
+def test_a_dry_run_never_asks_to_overwrite():
+    with patch('builtins.input', side_effect=AssertionError('prompted')):
+        args = _args(overwrite=True, dry_run=True)
+        assert handle_existing_results(Path('v.mp4'), args, logger, exists=True, action='extract') is True
+
+
+@pytest.mark.parametrize('flags', [
+    ['--viz-only', '--geo-only'], ['--viz-only', '--plot-only'], ['--geo-only', '--plot-only'], ['--geo-only', '--no-geo'],
+])
+def test_flags_that_leave_no_stage_to_run_are_a_usage_error(flags, capsys):
+    with patch('sys.argv', ['geotrax', 'v.mp4', *flags]), pytest.raises(SystemExit) as stop:
+        parse_cli_args()
+    assert stop.value.code == 2
+    assert 'cannot be combined' in capsys.readouterr().err
+
+
+@pytest.mark.parametrize('flags', [['--viz-only', '--no-geo'], ['--plot-only', '--no-geo'], ['--geo-only']])
+def test_flags_that_leave_a_stage_to_run_are_accepted(flags):
+    with patch('sys.argv', ['geotrax', 'v.mp4', *flags]):
+        parse_cli_args()
+
+
+def test_the_reference_frame_of_one_video_does_not_reach_the_next():
+    """Georeferencing adopts the anchor recorded for a video in the args that all videos share."""
+    args = _process_file_args(ref_frame=0)
+    with patch('geotrax.batch_process.process_step', side_effect=lambda *_: setattr(args, 'ref_frame', 20)):
+        process_file(Path('a.mp4'), args, logger)
+    assert args.ref_frame == 0
 
 
 def test_filter_files_excludes_nested_folders():
@@ -161,7 +194,7 @@ def test_filter_files_resolves_a_dot_scan_root(tmp_path, monkeypatch):
 
 # --- process_input interruption ----------------------------------------------
 
-def _run_process_input(tmp_path, process_file_effect):
+def _run_process_input(tmp_path, process_file_effect, plotting_effect=None):
     (tmp_path / 'a.mp4').touch()
     (tmp_path / 'b.mp4').touch()
     args = argparse.Namespace(
@@ -171,7 +204,7 @@ def _run_process_input(tmp_path, process_file_effect):
     with patch('geotrax.batch_process.load_config', return_value={}), \
             patch('geotrax.batch_process.sync_args_with_config'), \
             patch('geotrax.batch_process.process_file', side_effect=process_file_effect), \
-            patch('geotrax.batch_process.run_plotting') as plotting, \
+            patch('geotrax.batch_process.run_plotting', side_effect=plotting_effect) as plotting, \
             patch.object(logger, 'error') as error:
         with pytest.raises(SystemExit) as exc:
             process_input(args, logger)
@@ -194,6 +227,35 @@ def test_completed_run_with_failures_exits_one(tmp_path):
     code, plotting, _ = _run_process_input(tmp_path, [False, True])
     assert code == 1
     plotting.assert_called_once()
+
+
+@pytest.mark.parametrize('failure', [ValueError('bad'), SystemExit(1)])
+def test_a_plotting_failure_exits_one_and_keeps_the_list_of_failed_videos(tmp_path, failure):
+    code, _, error = _run_process_input(tmp_path, [False, True], plotting_effect=failure)
+    messages = [call.args[0] for call in error.call_args_list]
+    assert code == 1
+    assert any('Plotting failed' in message for message in messages)
+    assert any('1 video(s) could not be processed' in message and 'a.mp4' in message for message in messages)
+
+
+def test_an_interrupted_plotting_pass_exits_130(tmp_path):
+    code, _, _ = _run_process_input(tmp_path, [True, True], plotting_effect=KeyboardInterrupt)
+    assert code == 130
+
+
+def test_plotting_gets_the_videos_of_the_run_from_nested_folders(tmp_path):
+    (tmp_path / 'D1' / 'AM1').mkdir(parents=True)
+    (tmp_path / 'D1' / 'AM1' / 'c.mp4').touch()
+    _, plotting, _ = _run_process_input(tmp_path, [False, True, True])
+    assert [f.name for f in plotting.call_args.args[3]] == ['c.mp4', 'a.mp4', 'b.mp4']
+
+
+@pytest.mark.parametrize('name', ['missing.mp4', 'tracks.txt'])
+def test_an_input_that_is_no_video_or_folder_exits_one(tmp_path, name):
+    (tmp_path / 'tracks.txt').touch()
+    with pytest.raises(SystemExit) as exc:
+        process_input(argparse.Namespace(input=tmp_path / name), logger)
+    assert exc.value.code == 1
 
 
 
@@ -270,3 +332,75 @@ def test_a_dry_run_with_geo_only_still_reports_the_missing_tracks(tmp_path):
 def test_geo_only_on_a_never_extracted_video_marks_it_failed(tmp_path):
     args = _process_file_args(geo_only=True, no_geo=False, overwrite=False, yes=False)
     assert process_file(_video(tmp_path), args, logger) is False
+
+
+# --- the flight log is no result -----------------------------------------------
+
+def _batch_file_args(tmp_path, **overrides):
+    return argparse.Namespace(**{
+        'input': tmp_path / 'A1.mp4', 'viz_only': False, 'geo_only': False, 'plot_only': False, 'no_geo': False,
+        'overwrite': True, 'yes': True, 'dry_run': False, 'save': False, 'show': False, 'plot_save': False, 'plot_show': False,
+        **overrides})
+
+
+@pytest.mark.parametrize('overrides, runs', [({}, False), ({'geo_only': True}, False), ({'no_geo': True}, True)])
+def test_a_flight_log_at_the_result_path_fails_the_video_before_extraction(tmp_path, caplog, overrides, runs):
+    (tmp_path / 'A1.mp4').touch()
+    (tmp_path / 'A1.csv').write_text('frame,timestamp\n0,a\n')
+    with patch('geotrax.batch_process.detect_track_stabilize') as extract, \
+            patch('geotrax.batch_process.georeference') as georef:
+        done = process_file(tmp_path / 'A1.mp4', _batch_file_args(tmp_path, **overrides), logger, {'folder': '.'})
+    assert (done, extract.called, georef.called) == (runs, runs, False)
+    assert ('would overwrite its flight log' in caplog.text) is not runs
+
+
+# --- annotated videos of an earlier run ----------------------------------------
+
+def _visualize_in_batch(tmp_path, existing, **overrides):
+    """Run the visualization step of one video in modes 0 and 2 and return the modes that were rendered."""
+    (tmp_path / 'A1.mp4').touch()
+    (tmp_path / 'results').mkdir()
+    (tmp_path / 'results' / 'A1.txt').touch()
+    suffix = determine_suffix_and_fourcc()[0]
+    for mode in existing:
+        (tmp_path / 'results' / f'A1_mode_{mode}.{suffix}').touch()
+    args = _batch_file_args(tmp_path, viz_only=True, viz_mode=[0, 2], cfg='default',
+                            **{'save': True, 'overwrite': False, **overrides})
+    rendered = []
+    with patch('geotrax.batch_process.visualize_results', side_effect=lambda args, logger: rendered.extend(args.viz_mode)):
+        assert process_file(tmp_path / 'A1.mp4', args, logger, {'folder': 'results'})
+    assert args.viz_mode == [0, 2]
+    return rendered
+
+
+@pytest.mark.parametrize('existing, overrides, rendered', [
+    ([], {}, [0, 2]),
+    ([0], {}, [2]),
+    ([0, 2], {}, []),
+    ([0], {'overwrite': True}, [0, 2]),
+    ([0, 2], {'overwrite': True}, [0, 2]),
+    ([0, 2], {'save': False, 'show': True}, [0, 2]),
+    ([0], {'save': False, 'show': True}, [0, 2]),
+])
+def test_only_missing_annotated_videos_are_rendered(tmp_path, existing, overrides, rendered):
+    assert _visualize_in_batch(tmp_path, existing, **overrides) == rendered
+
+
+def test_a_preview_alone_never_asks_to_overwrite(tmp_path):
+    with patch('builtins.input', side_effect=AssertionError('asked')):
+        assert _visualize_in_batch(tmp_path, [0, 2], save=False, show=True, overwrite=True, yes=False) == [0, 2]
+
+
+def test_macos_sidecar_files_are_no_videos():
+    files = [Path('D1/A1.mp4'), Path('D1/._A1.mp4')]
+    assert filter_files_to_process(files, _args(), logger) == files[:1]
+
+
+@pytest.mark.parametrize('postfixes', [{'geo_transform_postfix': ''}, {'geo_transform_postfix': '_vid_transf'}])
+def test_a_homography_that_would_replace_other_results_fails_before_extraction(tmp_path, caplog, postfixes):
+    (tmp_path / 'A1.mp4').touch()
+    with patch('geotrax.batch_process.detect_track_stabilize') as extract, \
+            patch('geotrax.batch_process.georeference'):
+        done = process_file(tmp_path / 'A1.mp4', _batch_file_args(tmp_path), logger, {'folder': 'results', **postfixes})
+    assert (done, extract.called) == (False, False)
+    assert 'geo_transform_postfix' in caplog.text

@@ -248,7 +248,7 @@ georef:
   # Trajectory kinematics filtering and output quality thresholds
   filtering:
     filter_type: gaussian   # Smoothing filter applied to speed before differentiation; choices: [gaussian, savgol]
-    kernel_size: 14         # Smoothing kernel / window size [frames]; larger = smoother speed/acceleration; [1, inf)
+    kernel_size: 14         # Smoothing strength [frames]; gaussian: standard deviation of the kernel, which reaches 3x as far to each side; savgol: window length, an even one raised by one; larger = smoother speed/acceleration; gaussian: (0, inf), savgol: [2, inf)
     min_traj_length: 15     # Minimum number of georeferenced points required to keep a trajectory; shorter ones are discarded; [0, inf)
     visibility_margin: 4    # Distance [px] from any frame edge below which a vehicle is flagged as partially visible; [0, inf)
 

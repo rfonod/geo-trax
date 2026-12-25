@@ -10,6 +10,7 @@ import difflib
 import functools
 import json
 import logging
+import re
 import sys
 import tempfile
 from collections.abc import Iterator
@@ -348,7 +349,7 @@ def load_config(cfg_filepath: str | Path, logger: logging.Logger,
     """
     resolved_filepath = resolve_config_path(cfg_filepath)
     try:
-        with open(resolved_filepath) as f:
+        with open(resolved_filepath, 'rb') as f:
             kwargs = yaml.safe_load(f)
     except FileNotFoundError:
         logger.critical(f"Configuration file '{cfg_filepath}' not found.")
@@ -370,6 +371,7 @@ def load_config(cfg_filepath: str | Path, logger: logging.Logger,
 
     _migrate_legacy_sahi(kwargs, resolved_filepath, args, logger)
     filled = _fill_from_defaults(kwargs, _bundled_defaults())
+    _normalize_values(kwargs, resolved_filepath, logger)
     if filled and resolved_filepath not in _completed_configs_reported:
         _completed_configs_reported.add(resolved_filepath)
         listed = ', '.join(filled[:5]) + (f' and {len(filled) - 5} more' if len(filled) > 5 else '')
@@ -450,6 +452,7 @@ def _bundled_defaults() -> dict:
 
 
 _completed_configs_reported = set()  # config files whose filled-in keys were already logged in this process
+_null_outputs_reported = set()  # (config file, key) pairs whose null output setting was already reported
 
 # The 'extraction.sahi' block that geo-trax v1.3.0-v1.6.x shipped, with its defaults. v1.7.0 replaced
 # SAHI with Ultralytics' native tiling ('ultralytics.tile' / 'tile_overlap'); _migrate_legacy_sahi
@@ -573,6 +576,35 @@ def _fill_from_defaults(cfg: dict, defaults: dict, prefix: str = '') -> list[str
         elif isinstance(default, dict) and isinstance(cfg[actual], dict):
             added.extend(_fill_from_defaults(cfg[actual], default, f'{path}.'))
     return added
+
+
+def _parse_scientific(value: Any) -> Any:
+    """Return the number that a string such as `1e-3` spells, and any other value unchanged.
+
+    YAML 1.1 reads scientific notation without a decimal point as a string.
+    """
+    if isinstance(value, str) and re.fullmatch(r'[-+]?\d+(\.\d*)?[eE][-+]?\d+', value):
+        return float(value)
+    return value
+
+
+def _normalize_values(cfg: dict, cfg_path: Path, logger: logging.Logger) -> None:
+    """Replace, in place, two kinds of value that no stage can use as YAML reads them.
+
+    A string such as `1e-3` becomes a number where the bundled config holds one. A null in the
+    `output` section, whose keys all build paths, becomes the bundled value, with one warning per
+    config file and key.
+    """
+    defaults = _bundled_defaults()
+    for path in _iter_leaf_paths(defaults):
+        default, value = _get_by_path(defaults, path), _get_by_path(cfg, path)
+        if isinstance(default, (int, float)) and not isinstance(default, bool) and isinstance(value, str):
+            _set_by_path(cfg, path, _parse_scientific(value))
+        elif value is None and path.startswith('output.'):
+            _set_by_path(cfg, path, default)
+            if (cfg_path, path) not in _null_outputs_reported:
+                _null_outputs_reported.add((cfg_path, path))
+                logger.warning(f"'{path.replace('.', ' -> ')}' is null in '{cfg_path}'; using the default {default!r}.")
 
 
 def _set_by_path(cfg: dict, path: str, value: Any) -> None:
@@ -783,9 +815,15 @@ def _coerce_override_value(path: str, value: Any, current: Any, raw_value: str, 
     A null is accepted where the bundled config allows one: for a key it ships as null, and for the
     keys in _NULLABLE_PATHS, which it ships with a value although their comment documents null.
     Taking only the shipped value as the evidence rejected `--set cutout_width_px=null`.
+
+    For a numeric key, scientific notation that YAML reads as a string ('1e-3') is converted to the
+    number it spells (see _parse_scientific).
     """
     if current is None:
         return value  # a null in the config carries no type information
+
+    if isinstance(current, (int, float)) and not isinstance(current, bool):
+        value = _parse_scientific(value)
 
     if value is None:
         if _get_by_path(_bundled_defaults(), path, default=None) is None or path in _NULLABLE_PATHS:
@@ -883,7 +921,7 @@ def _load_class_names_mapping(value: str | Path | dict | list, logger: logging.L
             logger.error(f"Class names file '{path}' not found.")
             return None
         try:
-            with open(path) as f:
+            with open(path, 'rb') as f:
                 mapping = json.load(f) if path.suffix.lower() == '.json' else yaml.safe_load(f)
         except Exception as e:
             logger.error(f"Failed to read class names from '{path}': {e}.")

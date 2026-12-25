@@ -88,7 +88,7 @@ The console shows warnings, errors and a few key messages, such as applied overr
 | Linux | `$XDG_STATE_HOME/geo-trax/logs` (default `~/.local/state/geo-trax/logs`) |
 | Windows | `%LOCALAPPDATA%\geo-trax\Logs` |
 
-Each run gets its own file, named after the command module with a timestamp and process ID, e.g. `batch_process_20261023_141502_48213.log`. `--log-path` changes the folder, or pins an exact file when given a path that ends in `.log` or `.txt` (an existing file is used as is, whatever its suffix). `geotrax batch --dry-run` writes no log file.
+Each run gets its own file, named after the command module with a timestamp and process ID, e.g. `batch_process_20261023_141502_48213.log`. `--log-path` changes the folder, or pins an exact file when given a path that ends in `.log` or `.txt` (an existing file is used as is, whatever its suffix). `geotrax batch --dry-run` writes no log file. If the default folder cannot be written, for example on a cluster with a read-only home folder, the command warns and runs without a log file; a `--log-path` that cannot be written stops it.
 
 ## Update check
 

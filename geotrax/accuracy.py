@@ -45,7 +45,8 @@ Output:
   '<location>_accuracy.png'   : The map: the part of the orthophoto the master frame shows, colored by the distance
                                 to the nearest inlier (strong on the road, pale elsewhere), and the inliers.
   'registration_accuracy.csv' : One row per location: inliers, RMS residual, lens distortion, how much of the frame
-                                the inliers cover, and the share of the visible road per distance class.
+                                the inliers cover, and the share of the visible road per distance class. It covers
+                                the locations of the latest run only: each run replaces the table.
 
 Notes:
   - The offsets given next to the distance classes are not measured at the location. They are the median offsets
@@ -62,6 +63,7 @@ Notes:
 import argparse
 import json
 import logging
+import os
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -92,7 +94,7 @@ from geotrax.georeference import (
 )
 from geotrax.utils.cli_utils import add_cfg_arg, add_common_args, finalize_cli_args
 from geotrax.utils.config_utils import load_config, sync_args_with_config
-from geotrax.utils.file_utils import atomic_output, get_output_dir
+from geotrax.utils.file_utils import atomic_output, get_output_dir, is_sidecar_file
 from geotrax.utils.logging_utils import setup_logger
 from geotrax.utils.registration import PlanarModel, inlier_coverage
 
@@ -153,7 +155,8 @@ def find_registrations(source: Path, logger: logging.Logger) -> list[Path]:
     """Resolve *source* (a cached registration, or a folder holding them) to the files to report on.
 
     A folder is searched itself, then its 'master_frames' sub-folder, so both the master frames
-    folder and the orthophoto folder above it can be given.
+    folder and the orthophoto folder above it can be given. The '._*' files that macOS writes on some
+    drives are left out.
     """
     if source.is_file():
         if source.name.endswith(REGISTRATION_CACHE_SUFFIX):
@@ -164,7 +167,7 @@ def find_registrations(source: Path, logger: logging.Logger) -> list[Path]:
         logger.critical(f"Input '{source}' does not exist.")
         sys.exit(1)
     for folder in (source, source / 'master_frames'):
-        files = sorted(folder.glob(f'*{REGISTRATION_CACHE_SUFFIX}'))
+        files = sorted(f for f in folder.glob(f'*{REGISTRATION_CACHE_SUFFIX}') if not is_sidecar_file(f))
         if files:
             return files
     logger.critical(
@@ -173,6 +176,17 @@ def find_registrations(source: Path, logger: logging.Logger) -> list[Path]:
         f"--no-geo-refine or --no-master."
     )
     sys.exit(1)
+
+
+def default_ortho_folder(registration: Path) -> Path:
+    """Return the folder above the folder of a cached registration, which by default holds the orthophotos.
+
+    Where that folder, as given, has no orthophoto of the location, symbolic links are followed: a linked
+    master frames folder may lie next to the orthophotos, or point to one that does.
+    """
+    orthophoto = registration.name.removesuffix(REGISTRATION_CACHE_SUFFIX) + '.png'
+    as_given = Path(os.path.abspath(registration)).parent.parent
+    return next((f for f in (as_given, registration.resolve().parent.parent) if (f / orthophoto).exists()), as_given)
 
 
 def read_registration(filepath: Path, logger: logging.Logger) -> CachedRegistration | None:
@@ -486,14 +500,14 @@ def warn_about_far_road(
 def report_accuracy(args: argparse.Namespace, logger: logging.Logger) -> None:
     """Report on every cached registration that *args.input* resolves to.
 
-    A location that cannot be reported on, including one whose orthophoto files make a shared
-    helper exit, does not stop the others; the command then exits 1 at the end.
+    A location that cannot be reported on, including one whose files make a shared helper exit or
+    fail with an error, does not stop the others; the command then exits 1 at the end.
     """
     config = load_config(args.cfg, logger, args)
     sync_args_with_config(args, config, logger)
     validate_refinement_config(config['georef'], logger)
     files = find_registrations(args.input, logger)
-    ortho_folder = args.ortho_folder or files[0].resolve().parent.parent
+    ortho_folder = args.ortho_folder or default_ortho_folder(files[0])
     output_dir = get_output_dir(files[0], config['output'])
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -502,6 +516,9 @@ def report_accuracy(args: argparse.Namespace, logger: logging.Logger) -> None:
         try:
             row = report_location(filepath, ortho_folder, args, config['georef'], output_dir, logger)
         except SystemExit:
+            row = None
+        except Exception as e:
+            logger.error(f"Could not report on '{filepath}': {type(e).__name__}: {e}")
             row = None
         if row is not None:
             rows.append(row)

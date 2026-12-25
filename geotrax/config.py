@@ -124,11 +124,18 @@ def _error(message: str) -> None:
 
 
 def _run_show(preset: str | None) -> None:
+    """Print one preset, or the overview of all of them.
+
+    A preset is written as UTF-8 whatever the console's encoding, so that redirecting it to a file
+    on Windows gives an exact copy.
+    """
     if preset is not None:
         src = CFG_DIR / f'{preset}.yaml'
         if not src.is_file():
             _error(f"bundled preset not found: '{src}'.")
-        print(src.read_text())
+        if hasattr(sys.stdout, 'reconfigure'):
+            sys.stdout.reconfigure(encoding='utf-8')
+        print(src.read_text(encoding='utf-8'))
         return
 
     print("geo-trax is driven by a single pipeline config that controls every stage: detection,")

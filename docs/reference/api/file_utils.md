@@ -16,6 +16,16 @@ Where each stage writes its results, how they are written safely, and small help
 
 ::: geotrax.utils.file_utils.no_vehicles_detected
 
+::: geotrax.utils.file_utils.find_flight_log
+
+::: geotrax.utils.file_utils.result_is_flight_log
+
+::: geotrax.utils.file_utils.is_trajectory_csv
+
+::: geotrax.utils.file_utils.is_tracks_file
+
+::: geotrax.utils.file_utils.is_sidecar_file
+
 ::: geotrax.utils.file_utils.DEFAULT_OUTPUT
 
 ## Writing files
@@ -38,6 +48,10 @@ Where each stage writes its results, how they are written safely, and small help
 
 ::: geotrax.utils.file_utils.get_video_frame_rate
 
+::: geotrax.utils.file_utils.companion_video
+
 ::: geotrax.utils.file_utils.get_keyframe_times
+
+::: geotrax.utils.file_utils.set_video_rotation
 
 ::: geotrax.utils.file_utils.determine_suffix_and_fourcc

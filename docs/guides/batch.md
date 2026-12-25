@@ -34,7 +34,7 @@ geotrax batch path/to/videos/ -c lenient --exclude-patterns test tmp --no-geo
 
 ## Re-runs and stage selection
 
-Each stage first checks whether its output already exists and skips the video if it does, so an interrupted run resumes where it stopped. Tracks, transforms and georeferenced CSVs are written atomically (to a hidden temporary name, then renamed), so one that exists is always complete. Annotated videos are the exception: one stopped with `q` or Ctrl+C is kept as a partial video and counts as done, so render it again with `--viz-only --overwrite`. Pass `--overwrite` to recompute, and `--yes` to skip the confirmation.
+Each stage first checks whether its output already exists and skips the video if it does, so an interrupted run resumes where it stopped. Tracks, transforms and georeferenced CSVs are written atomically (to a hidden temporary name, then renamed), so one that exists is always complete. Annotated videos are the exception: one stopped with `q` or Ctrl+C is kept as a partial video and counts as done, so render it again with `--viz-only --overwrite`. Pass `--overwrite` to recompute, and `--yes` to skip the confirmation. When only some of the requested `--viz-mode` videos exist, the missing ones are rendered and the others are kept. A preview without saving (`--show --no-save`) neither needs nor replaces them, so it always runs.
 
 To run or repeat a subset of the stages:
 
@@ -45,16 +45,18 @@ To run or repeat a subset of the stages:
 | `--viz-only` | visualization only (needs the tracks from a previous run) |
 | `--plot-only` | plotting only |
 
-Georeferencing and visualization both need the tracks file from extraction. A video in which nothing was detected has none, but it is not a failure: its run metadata records zero vehicles, so later runs count its extraction as done (pass `--overwrite` to repeat it) and skip its other stages. A video that was never extracted, by contrast, fails `--geo-only` and `--viz-only`. A failure in one video does not stop the batch: the video is marked failed, its later stages are skipped, and the run continues.
+Give at most one of `--geo-only`, `--viz-only` and `--plot-only`; `--geo-only` with `--no-geo` is refused as well, since nothing would be left to run.
+
+Georeferencing and visualization both need the tracks file from extraction. A video in which nothing was detected has none, but it is not a failure: its run metadata records zero vehicles, so later runs count its extraction as done (pass `--overwrite` to repeat it) and skip its other stages. A video that was never extracted, by contrast, fails `--geo-only` and `--viz-only`. A video whose georeferenced results would [overwrite its flight log](georeference.md#outputs) or its tracks fails before its extraction starts. A failure in one video does not stop the batch: the video is marked failed, its later stages are skipped, and the run continues.
 
 ## Directory mode
 
 Given a folder, `batch` collects every video below it. Two filters narrow the scan:
 
-- `--folders-exclude` skips folders by name, together with everything nested inside them. The configured output folder (default `results`) is always excluded on top of this list, so the annotated videos of an earlier run are never picked up as input.
+- `--folders-exclude` skips folders by name, together with everything nested inside them. The configured output folder (default `results`) is always excluded on top of this list, so the annotated videos of an earlier run are never picked up as input. Neither are the hidden `._*` files that macOS puts next to the videos on exFAT and network drives.
 - `--exclude-patterns` skips videos whose filename contains any of the given substrings.
 
-In directory mode `--cut-frame-right` is ignored (with a warning if you passed it), so every video is processed to its last frame.
+In directory mode `--cut-frame-right` is ignored (with a warning if you passed it), so every video is processed to its last frame. The plots are drawn at the end, for the videos of the run in all nested folders and for the result files lying directly in the given folder.
 
 For multi-drone projects, the [recommended folder layout](own-data.md#folder-layout) lets `batch` find the orthophotos, master frames and segmentations without any path flag: it walks up from each video to the `PROCESSED` folder and looks for a sibling `ORTHOPHOTOS` folder.
 
@@ -63,9 +65,10 @@ For multi-drone projects, the [recommended folder layout](own-data.md#folder-lay
 | Code | Meaning |
 |---|---|
 | `0` | every video succeeded (or was skipped as already done) |
-| `1` | at least one video failed; the failures are listed at the end |
-| `130` | interrupted with Ctrl+C or `q` in the preview window; the failures so far are listed |
+| `1` | at least one video or its plots failed (the failures are listed at the end), or the input is missing or not a video |
+| `2` | the command line is invalid, e.g. it combines two of the `--*-only` flags |
+| `130` | interrupted with Ctrl+C or `q` in the preview window, also while plotting; the failures so far are listed |
 
 A video in which nothing was detected counts as succeeded. `--geo-only` or `--viz-only` on a video that was never extracted counts as failed, since the requested stage cannot run.
 
-`--dry-run` does not create a log file, so it is safe to run freely before a long job. All options are listed in the [CLI reference](../reference/cli/batch.md).
+`--dry-run` creates no log file and never asks for confirmation, not even with `--overwrite`, so it is safe to run freely before a long job. All options are listed in the [CLI reference](../reference/cli/batch.md).

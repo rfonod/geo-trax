@@ -141,6 +141,8 @@ def test_missing_equals_sign_is_rejected(cfg, caplog):
     ('max_features=4000', 'stabilo.max_features', 4000),
     ('conf=0.4', 'ultralytics.conf', 0.4),
     ('conf=1', 'ultralytics.conf', 1.0),                         # int widens into a float slot
+    ('conf=1e-3', 'ultralytics.conf', 0.001),                    # YAML 1.1 reads this one as a string
+    ('max_features=1E4', 'stabilo.max_features', 10000),
     ('botsort.track_buffer=45.0', 'tracker.botsort.track_buffer', 45),  # whole float into an int slot
     ('cut_frame_right=null', 'processing.cut_frame_right', None),
     ('cut_frame_right=120', 'processing.cut_frame_right', 120),  # a null slot accepts any type

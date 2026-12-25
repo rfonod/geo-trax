@@ -106,43 +106,79 @@ from geotrax.utils.constants import (
 from geotrax.utils.data_utils import PlotColors
 from geotrax.utils.file_utils import (
     DEFAULT_OUTPUT,
+    build_result_path,
     detect_delimiter,
     determine_location_id,
     get_ortho_folder,
     get_output_dir,
+    is_sidecar_file,
+    is_tracks_file,
+    is_trajectory_csv,
+    result_is_flight_log,
 )
 from geotrax.utils.logging_utils import setup_logger
 
 colors = PlotColors()
 AGG_STEM_MAX_LEN = 120
 
+# Columns of a georeferenced or aggregated CSV that the plots draw from
+GEO_COLUMNS = (
+    'Vehicle_ID',
+    'Vehicle_Class',
+    'Ortho_X',
+    'Ortho_Y',
+    'Local_X',
+    'Local_Y',
+    'Longitude',
+    'Latitude',
+    'Vehicle_Length',
+    'Vehicle_Width',
+    'Vehicle_Speed',
+    'Vehicle_Acceleration',
+)
+
 def generate_plots(args: argparse.Namespace, logger: logging.Logger) -> None:
     """
     Generate plots for the input file or directory.
+
+    In a directory, a file that cannot be plotted is reported and does not stop the others; the
+    command then exits 1 at the end. ``args.videos``, set by ``geotrax batch`` on a directory, lists
+    the videos of that run, nested folders included (see determine_files_to_process).
     """
     # load_config_all() has already reconciled the CLI flags with the config in both directions
     # (see sync_args_with_config), so args and config agree and either can be read from here on.
     config = load_config_all(args, logger)['main']
     plot_cfg = config['plotting']
     colors.set_colors(plot_cfg['colors'])
-    files = determine_files_to_process(args.input, config['plotting']['skip_filenames_with'], logger)
+    files = determine_files_to_process(
+        args.input, config['plotting']['skip_filenames_with'], logger, getattr(args, 'videos', None), config.get('output')
+    )
     ortho_folder = get_ortho_folder(args.input, args.ortho_folder, logger, critical=False)
 
-    data_at_location_id = {}
-    try:
-        for file in files:
+    data_at_location_id, failed = {}, []
+    for file in files:
+        try:
             process_file(file, ortho_folder, data_at_location_id, config, logger)
-    except KeyboardInterrupt:
-        logger.notice("Keyboard interrupt detected. Exiting...")
-        return
+        except KeyboardInterrupt:
+            logger.notice("Keyboard interrupt detected. Exiting...")
+            raise
+        except (Exception, SystemExit) as e:
+            if not args.input.is_dir():
+                raise
+            logger.error(f"Could not plot '{file}': {e!r}")
+            failed.append(file)
 
     if args.aggregate:
-        handle_aggregation(data_at_location_id, config, logger)
+        failed += handle_aggregation(data_at_location_id, config, logger)
+    if failed:
+        sys.exit(1)
 
 
 def process_file(file: Path, ortho_folder: Path | None, data_at_location_id: dict, config: dict, logger: logging.Logger) -> None:
     """
     Process an individual file and generate plots or aggregate data.
+
+    Exits 1 when the file has results but none of them can be read.
     """
     filepath_img, filepath_geo, filepath_ortho, filepath_seg, location_id = get_filepaths(file, ortho_folder, config, logger)
     if filepath_img is None and filepath_geo is None:
@@ -150,6 +186,8 @@ def process_file(file: Path, ortho_folder: Path | None, data_at_location_id: dic
         return
 
     df_img, df_geo, coordinates = read_trajectory_data(filepath_img, filepath_geo, config, logger)
+    if df_img is None and df_geo is None:
+        sys.exit(1)
     if not config['args'].aggregate or (df_geo is not None and 'Drone_ID' in df_geo.columns):
         plot_data((df_img, df_geo), (filepath_img, filepath_geo, filepath_ortho, filepath_seg), coordinates, config, logger)
     else:
@@ -220,10 +258,14 @@ def aggregated_stem(location_id: str, stems: list) -> str:
     return stem
 
 
-def handle_aggregation(data_at_location_id: dict, config: dict, logger: logging.Logger) -> None:
+def handle_aggregation(data_at_location_id: dict, config: dict, logger: logging.Logger) -> list:
     """
     Handle the aggregation of data per location ID and generate plots.
+
+    A location that cannot be plotted is reported and does not stop the others; returns the IDs of
+    those locations.
     """
+    failed = []
     if config['args'].id > 0:
         logger.warning("The vehicle ID argument is not supported when aggregating data per location ID. Ignoring the vehicle ID argument.")
         config['args'].id = 0
@@ -235,7 +277,12 @@ def handle_aggregation(data_at_location_id: dict, config: dict, logger: logging.
         df_geo = pd.concat(valid_geo, ignore_index=True) if valid_geo else None
         filepath_img = data['filepath_img_base'] / f"{aggregated_stem(location_id, data['img_stems'])}.txt" if df_img is not None else None
         filepath_geo = data['filepath_geo_base'] / f"{aggregated_stem(location_id, data['geo_stems'])}.csv" if df_geo is not None else None
-        plot_data((df_img, df_geo), (filepath_img, filepath_geo, data['filepath_ortho'], data['filepath_seg']), data['coordinates'], config, logger)
+        try:
+            plot_data((df_img, df_geo), (filepath_img, filepath_geo, data['filepath_ortho'], data['filepath_seg']), data['coordinates'], config, logger)
+        except (Exception, SystemExit) as e:
+            logger.error(f"Could not plot location ID {location_id}: {e!r}")
+            failed.append(location_id)
+    return failed
 
 
 def plot_data(dfs: tuple, filepaths: tuple, coordinates: tuple, config: dict, logger: logging.Logger) -> None:
@@ -296,9 +343,17 @@ def plot_data(dfs: tuple, filepaths: tuple, coordinates: tuple, config: dict, lo
     pbar.close()
 
 
-def determine_files_to_process(input_path: Path, skip_filenames_with: list, logger: logging.Logger) -> list:
+def determine_files_to_process(input_path: Path, skip_filenames_with: list, logger: logging.Logger, videos: list | None = None,
+                               output_cfg: dict | None = None) -> list:
     """
     Determine the files to process based on the input path and the filenames to skip.
+
+    In a directory, the videos and result files lying directly in it are plotted, leaving out CSV
+    files without trajectories (flight logs lie next to the videos), text files that hold no tracks,
+    and the '._*' files that macOS writes on some drives. ``videos``, when given, replaces the videos
+    found there: a batch run covers nested folders and applies exclusions of its own. The results of a
+    listed video are plotted with it, so where the output folder is the directory itself they are not
+    listed a second time.
     """
     if not input_path.exists():
         logger.critical(f"File or directory '{input_path}' not found.")
@@ -307,8 +362,14 @@ def determine_files_to_process(input_path: Path, skip_filenames_with: list, logg
     files = [input_path]
     if input_path.is_dir():
         files = [f for f in input_path.iterdir() if f.suffix.lower() in VIDEO_FORMATS or f.suffix in RESULTS_FORMATS]
-        files = [f for f in files if not any(word in f.stem for word in skip_filenames_with)]
-        files = sorted(files)
+        files = [f for f in files if not is_sidecar_file(f) and not any(word in f.stem for word in skip_filenames_with or [])]
+        files = [f for f in files if f.suffix != '.csv' or is_trajectory_csv(f)]
+        files = [f for f in files if f.suffix != '.txt' or is_tracks_file(f)]
+        found_videos = [f for f in files if f.suffix.lower() in VIDEO_FORMATS]
+        results = [f for f in files if f.suffix.lower() not in VIDEO_FORMATS]
+        videos = found_videos if videos is None else list(videos)
+        covered = {build_result_path(v, kind, output_cfg).resolve() for v in videos for kind in ('processed', 'georeferenced')}
+        files = sorted([f for f in results if f.resolve() not in covered] + videos)
         if len(files) == 0:
             logger.critical(f"No valid video files ({VIDEO_FORMATS}) or result files ({RESULTS_FORMATS}) found in the input folder {input_path}")
             sys.exit(1)
@@ -329,14 +390,16 @@ def get_filepaths(file: Path, ortho_folder: Path | None, config: dict, logger: l
         filepath_geo = out_dir / f"{file.stem}{geo_postfix}.csv"
         if not filepath_img.is_file():
             filepath_img = None
-        if not filepath_geo.is_file():
+        if not filepath_geo.is_file() or result_is_flight_log(file, out_cfg):
             filepath_geo = None
     elif file.suffix == '.txt' and file.exists():
         filepath_img = file
     elif file.suffix == '.csv' and file.exists():
         filepath_geo = file
 
-    location_id = determine_location_id(file, logger)
+    location_id = None
+    if config['args'].aggregate or (filepath_geo and ortho_folder):
+        location_id = determine_location_id(file, logger)
     if filepath_geo and ortho_folder:
         filepath_ortho = ortho_folder / f"{location_id}.png"
         if config['args'].segmentations:
@@ -393,11 +456,14 @@ def read_trajectory_data(filepath_img: Path, filepath_geo: Path, config: dict, l
             df_img, coordinates_img = None, None
         else:
             df_img = filter_classes(df_img, config['args'].class_filter)
-            df_img['Vehicle_Class'] = df_img['Vehicle_Class'].map(config['class_names'])
+            df_img['Vehicle_Class'] = label_classes(df_img['Vehicle_Class'], config)
 
     if filepath_geo:
         try:
             df_geo = pd.read_csv(filepath_geo, low_memory=False)
+            missing = [column for column in GEO_COLUMNS if column not in df_geo.columns]
+            if missing:
+                raise ValueError(f"'{filepath_geo}' lacks the column(s) {', '.join(missing)}")
             coordinates_geo = {
                 'Orthophoto image coordinates': ['Ortho_X', 'Ortho_Y'],
                 'Local planar coordinates': ['Local_X', 'Local_Y'],
@@ -408,9 +474,21 @@ def read_trajectory_data(filepath_img: Path, filepath_geo: Path, config: dict, l
             df_geo, coordinates_geo = None, None
         else:
             df_geo = filter_classes(df_geo, config['args'].class_filter)
-            df_geo['Vehicle_Class'] = df_geo['Vehicle_Class'].astype(int).map(config['class_names'])
+            df_geo['Vehicle_Class'] = label_classes(df_geo['Vehicle_Class'].astype(int), config)
 
     return df_img, df_geo, (coordinates_img, coordinates_geo)
+
+
+def label_classes(class_ids: pd.Series, config: dict) -> pd.Series:
+    """
+    Map class IDs to their names, showing a class without a name by its ID.
+
+    Such a class is also added to config['class_names'], after the named ones, because the plots list
+    only the classes found there.
+    """
+    names = config['class_names']
+    config['class_names'] = {**names, **{int(c): str(int(c)) for c in sorted(class_ids.unique()) if c not in names}}
+    return class_ids.map(config['class_names'])
 
 
 def filter_classes(df: pd.DataFrame, class_filter: list) -> pd.DataFrame:
@@ -710,6 +788,9 @@ def plot_vehicle_dimensions_distribution(df: pd.DataFrame, filepath: Path, confi
 def plot_kinematics_for_vehicle_id(df: pd.DataFrame, filepath: Path, config: dict, logger: logging.Logger) -> None:
     """
     Plot the speed and acceleration for the specified vehicle ID.
+
+    Points with an undefined timestamp (frames missing from the flight log) have no place on the
+    time axis and are left out; without any valid timestamp, the frame number is the axis.
     """
     args = config['args']
     df = df.copy()
@@ -721,16 +802,23 @@ def plot_kinematics_for_vehicle_id(df: pd.DataFrame, filepath: Path, config: dic
 
     x_label = 'Elapsed time [s]'
     if 'Timestamp' in vehicle.columns:
-        elapsed_time = pd.to_datetime(vehicle['Timestamp'])
-        elapsed_time = (elapsed_time - elapsed_time.iloc[0]).dt.total_seconds()
+        times = pd.to_datetime(vehicle['Timestamp'], errors='coerce', format='mixed')
     elif 'Local_Time' in vehicle.columns:
-        elapsed_time = pd.to_datetime(vehicle['Local_Time'], format='%H:%M:%S.%f')
-        elapsed_time = (elapsed_time - elapsed_time.iloc[0]).dt.total_seconds()
+        times = pd.to_datetime(vehicle['Local_Time'], format='%H:%M:%S.%f')
+    else:
+        times = pd.Series(pd.NaT, index=vehicle.index)
+    defined = times.notna()
+    if defined.any():
+        if not defined.all():
+            logger.warning(f"Vehicle ID={args.id} in {filepath.stem}: {(~defined).sum()} of {len(vehicle)} points have "
+                           f"an undefined timestamp and are left out.")
+        vehicle, times = vehicle[defined], times[defined]
+        elapsed_time = (times - times.iloc[0]).dt.total_seconds()
     elif 'Frame_Number' in vehicle.columns:
         elapsed_time = vehicle['Frame_Number']
         x_label = 'Frame #'
     else:
-        logger.error(f"Neither 'Timestamp' nor 'Frame_Number' column found in {filepath.stem}")
+        logger.error(f"Neither valid timestamps nor a 'Frame_Number' column found in {filepath.stem}")
         return
 
     plt.figure(figsize=(12, 6))
@@ -800,6 +888,7 @@ def default_plot_args(**overrides) -> argparse.Namespace:
     """
     defaults = {
         'input': None,
+        'videos': None,
         'save': None,
         'show': None,
         'cfg': DEFAULT_CFG,

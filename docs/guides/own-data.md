@@ -116,8 +116,8 @@ Section,Lane,tlx,tly,blx,bly,brx,bry,trx,try
 1_1,2,7480,1403,6021,3313,6101,3378,7561,1471
 ```
 
-- `Section`: the road-section label written to `Road_Section`, any text.
-- `Lane`: the lane label written to `Lane_Number`.
+- `Section`: the road-section label written to `Road_Section`, any text. Avoid `NA`, `null` and similar words, which `geotrax aggregate` and most other programs read as an empty cell.
+- `Lane`: the lane number written to `Lane_Number`, an integer. `geotrax georeference` stops at a label that is not a number.
 - `tlx` to `try`: the top-left, bottom-left, bottom-right and top-right corners of the lane, in pixels of `A.png`.
 
 <figure markdown="span">
@@ -127,7 +127,7 @@ Section,Lane,tlx,tly,blx,bly,brx,bry,trx,try
 
 The polygons also tell the georeferencing where the road is: the registrations are fitted to the features on it, which is more accurate than fitting to rooftops and trees as well ([Fitting to the road](accuracy.md#fitting-to-the-road)). Trace the visible road surface, and cover the approaches your videos show. If the road has too few features for a reliable fit, all features are used, and the log says so.
 
-Each lane is one quadrilateral, so split a curved lane into several rows with the same `Section` and `Lane`. Points outside every polygon get no section or lane; avoid overlapping polygons, since a point inside two of them gets only one. Columns after the tenth are ignored. `--plot-segmentations` also needs an overlay image `segmentations/A.png`, which [`tools/viz_segmentations.py`](https://github.com/rfonod/geo-trax/blob/main/tools/viz_segmentations.py) draws from the CSV.
+Each lane is one quadrilateral, so split a curved lane into several rows with the same `Section` and `Lane`. Points outside every polygon get no section or lane; avoid overlapping polygons, since a point inside two of them gets the labels of only one, the first in the file. Columns after the tenth are ignored. `--plot-segmentations` also needs an overlay image `segmentations/A.png`, which [`tools/viz_segmentations.py`](https://github.com/rfonod/geo-trax/blob/main/tools/viz_segmentations.py) draws from the CSV.
 
 ## Flight logs
 
@@ -136,9 +136,9 @@ Optional, but [`geotrax aggregate`](aggregate.md) skips results without timestam
 | Column | Content |
 |---|---|
 | `frame` | Video frame index, from 0. A log that starts at another number is shifted to 0, with a warning. |
-| `timestamp` | Time of that frame, e.g. `2022-10-07 17:52:13.500`, in any format pandas can parse. |
+| `timestamp` | Date and time of that frame, e.g. `2022-10-07 17:52:13.500`, in any format pandas can parse. `aggregate` skips results with plain numbers, such as epoch seconds. |
 
-Other columns are ignored by georeferencing. Timestamps are copied as they are into the `Timestamp` column; frames missing from the log get the placeholder `0000-00-00 00:00:00.000`, and `aggregate` drops those rows. `aggregate` keeps only the time of day (`Local_Time`) and converts no time zones, so write the log in local time. For DJI drones, the `tools/` scripts that merge the recorded segments and cut them into per-location clips also turn the drone's `.SRT` logs into these CSVs; the README walks through them under [From raw footage to trajectories](https://github.com/rfonod/geo-trax#real-world-deployment-the-songdo-experiment).
+Other columns are ignored by georeferencing, which stops if either of these two is missing. If a frame is listed more than once, its first entry is used. Timestamps are copied as they are into the `Timestamp` column; frames missing from the log get the placeholder `0000-00-00 00:00:00.000`, and `aggregate` drops those rows. `aggregate` keeps only the time of day (`Local_Time`) and converts no time zones, so write the log in local time. For DJI drones, the `tools/` scripts that merge the recorded segments and cut them into per-location clips also turn the drone's `.SRT` logs into these CSVs; the README walks through them under [From raw footage to trajectories](https://github.com/rfonod/geo-trax#real-world-deployment-the-songdo-experiment).
 
 ## Settings to adapt
 

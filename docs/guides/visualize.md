@@ -67,6 +67,8 @@ What to know when reading them:
 
 ## Output
 
-`video_file_mode_X.mp4` (`<stem><visualization_postfix>_mode_<X>.mp4`) in the output folder, one per requested mode. A render that fails part-way deletes its partial video, so `batch` renders it again next time. Stopping with `q` or Ctrl+C keeps the partial video, which `batch` then treats as done; pass `--overwrite` to render it again.
+`video_file_mode_X.mp4` (`<stem><visualization_postfix>_mode_<X>.mp4`) in the output folder, one per requested mode. A render that fails part-way deletes its partial video, so `batch` renders it again next time. The command then exits with status 1; after an error while drawing one mode, the remaining modes are still rendered first. Stopping with `q` or Ctrl+C keeps the partial video, which `batch` then treats as done; pass `--overwrite` to render it again.
+
+Speeds and lanes come from the georeferenced CSV. If it lists vehicles that the tracks do not have, it was computed before the video was last extracted, and a warning asks you to run `geotrax georeference` again.
 
 All display settings live in the [`visualization`](../reference/config/visualization.md) section; the options are in the [CLI reference](../reference/cli/visualize.md).

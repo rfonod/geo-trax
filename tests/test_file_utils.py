@@ -4,6 +4,7 @@
 """Tests for file utilities."""
 
 import argparse
+import logging
 from pathlib import Path
 
 import cv2
@@ -17,7 +18,11 @@ from geotrax.utils.file_utils import (
     detect_delimiter,
     determine_location_id,
     determine_suffix_and_fourcc,
+    find_flight_log,
+    get_ortho_folder,
     get_output_dir,
+    is_tracks_file,
+    result_is_flight_log,
     get_video_frame_rate,
     no_vehicles_detected,
     output_folder_exclusion,
@@ -249,3 +254,107 @@ def test_no_vehicles_detected_when_the_run_recorded_none(tmp_path):
 ])
 def test_no_vehicles_detected_needs_a_zero_record_and_no_tracks(tmp_path, metadata, tracks):
     assert no_vehicles_detected(_write_run(tmp_path, metadata, tracks)) is False
+
+
+# --- get_ortho_folder ----------------------------------------------------------
+
+@pytest.mark.parametrize(
+    'cwd, source',
+    [
+        ('.', 'PROCESSED/2022/D1/AM1/A1.mp4'),
+        ('.', 'PROCESSED'),
+        ('PROCESSED', '.'),
+        ('PROCESSED', '2022/D1/AM1/A1.mp4'),
+        ('PROCESSED/2022/D1/AM1', 'A1.mp4'),
+        ('PROCESSED/2022/D1/AM1', '../AM1/A1.mp4'),
+    ],
+)
+def test_the_orthophotos_are_found_from_anywhere_in_the_project(tmp_path, monkeypatch, cwd, source):
+    (tmp_path / 'ORTHOPHOTOS').mkdir()
+    video = tmp_path / 'PROCESSED' / '2022' / 'D1' / 'AM1' / 'A1.mp4'
+    video.parent.mkdir(parents=True)
+    video.touch()
+    monkeypatch.chdir(tmp_path / cwd)
+    found = get_ortho_folder(Path(source), None, logging.getLogger(__name__))
+    assert found.resolve() == (tmp_path / 'ORTHOPHOTOS').resolve()
+
+
+def test_no_project_layout_gives_no_ortho_folder(tmp_path):
+    logger = logging.getLogger(__name__)
+    assert get_ortho_folder(tmp_path / 'A1.mp4', None, logger, critical=False) is None
+    with pytest.raises(SystemExit):
+        get_ortho_folder(tmp_path / 'A1.mp4', None, logger)
+
+
+# --- the flight log and the georeferenced result share a name ------------------
+
+LOG = 'frame,timestamp\n0,2022-10-07 08:00:00.000\n'
+RESULT = 'Vehicle_ID,Timestamp,Vehicle_Class\n1,2022-10-07 08:00:00.000,0\n'
+
+
+@pytest.mark.parametrize('suffix', ['.csv', '.CSV'])
+def test_the_flight_log_is_found_in_either_case(tmp_path, suffix):
+    (tmp_path / f'A1{suffix}').write_text(LOG)
+    assert find_flight_log(tmp_path / 'A1.mp4').read_text() == LOG
+
+
+def test_a_result_written_next_to_the_video_is_not_a_flight_log(tmp_path):
+    (tmp_path / 'A1.csv').write_text(RESULT)
+    assert find_flight_log(tmp_path / 'A1.mp4') is None
+
+
+@pytest.mark.parametrize('content, is_log, is_result', [(LOG, True, False), (RESULT, False, True)])
+def test_a_flight_log_never_counts_as_the_georeferenced_result(tmp_path, content, is_log, is_result):
+    """With the video's own folder as output folder, both are <video>.csv."""
+    video = tmp_path / 'A1.mp4'
+    (tmp_path / 'A1.csv').write_text(content)
+    for folder in ('.', str(tmp_path)):
+        assert result_is_flight_log(video, {'folder': folder}) is is_log
+        assert check_if_results_exist(video, 'georeferenced', output_cfg={'folder': folder})[0] is is_result
+    assert not result_is_flight_log(video, {'folder': '.', 'georeferenced_postfix': '_geo'})
+    assert not result_is_flight_log(video)
+
+
+@pytest.mark.parametrize('content, is_tracks', [
+    ('0,1,' + ','.join(['2.5'] * 12) + '\n', True),   # with stabilization
+    (' '.join(['1'] * 10) + '\n', True),              # without
+    ('0,1,' + ','.join(['nan'] * 12) + '\n', True),
+    ('7000.0 6500.0\n', False),                       # an orthophoto parameter file
+    ('flown on Monday, by two pilots\n', False),
+    ('', False),
+])
+def test_is_tracks_file(tmp_path, content, is_tracks):
+    path = tmp_path / 'A1.txt'
+    path.write_text(content)
+    assert is_tracks_file(path) is is_tracks
+    assert not is_tracks_file(tmp_path / 'missing.txt')
+
+
+# --- shared files and sidecar files --------------------------------------------
+
+@pytest.mark.parametrize('keep_suffix', [False, True])
+def test_two_processes_writing_a_shared_file_do_not_mix(tmp_path, keep_suffix):
+    from geotrax.utils.file_utils import atomic_output
+    target = tmp_path / 'A_registration.json'
+    with atomic_output(target, keep_suffix, shared=True) as slow:
+        slow.write_text('AAAA')
+        with atomic_output(target, keep_suffix, shared=True) as fast:
+            assert fast != slow
+            fast.write_text('B')
+        assert target.read_text() == 'B'
+    assert target.read_text() == 'AAAA'
+    assert list(tmp_path.iterdir()) == [target]
+    assert slow.name.startswith('.A_registration.')
+    assert slow.name.endswith('.tmp.json' if keep_suffix else '.tmp')
+
+
+@pytest.mark.parametrize('name, expected', [('._A1.mp4', True), ('A1.mp4', False), ('.A1.mp4', False), ('_A1.mp4', False)])
+def test_is_sidecar_file(name, expected):
+    from geotrax.utils.file_utils import is_sidecar_file
+    assert is_sidecar_file(Path('/data') / name) is expected
+
+
+def test_the_hint_to_skip_georeferencing_names_its_command(tmp_path, caplog):
+    with pytest.raises(SystemExit):
+        get_ortho_folder(tmp_path / 'A1.mp4', None, logging.getLogger(__name__))
+    assert "--no-geo argument of 'geotrax batch'" in caplog.text

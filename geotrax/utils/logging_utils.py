@@ -5,6 +5,7 @@
 
 import logging
 import os
+import sys
 from datetime import datetime
 from pathlib import Path
 
@@ -58,8 +59,9 @@ class FileFormatter(logging.Formatter):
 
 
 def notice(self, message, *args, **kwargs):
-    """Log a message at the custom NOTICE level (between INFO and WARNING)."""
+    """Log a message at the custom NOTICE level (between INFO and WARNING), with the caller as its origin."""
     if self.isEnabledFor(NOTICE_LEVEL):
+        kwargs['stacklevel'] = kwargs.get('stacklevel', 1) + 1
         self._log(NOTICE_LEVEL, message, args, **kwargs)
 logging.Logger.notice = notice
 
@@ -85,9 +87,10 @@ def setup_logger(name: str, verbose: bool = False, log_path: str | Path | None =
     """Create the logger that every geo-trax command uses: colored console output plus a log file.
 
     The console shows NOTICE and above (INFO and above when `verbose`); the file always records INFO
-    and above. The first call also starts a non-blocking, cached check for a newer geo-trax on PyPI
-    (disable it with `GEOTRAX_DISABLE_UPDATE_CHECK=1`). Each call adds handlers, so create a
-    logger once per name.
+    and above, in UTF-8. When the default folder cannot be written, or not determined because the
+    home folder is unknown, a warning is shown and the run goes on without a log file. The first call
+    also starts a non-blocking, cached check for a newer geo-trax on PyPI (disable it with
+    `GEOTRAX_DISABLE_UPDATE_CHECK=1`). Each call adds handlers, so create a logger once per name.
 
     Args:
         name: Logger name; its last dotted component also names the auto-named log file.
@@ -103,6 +106,9 @@ def setup_logger(name: str, verbose: bool = False, log_path: str | Path | None =
     Returns:
         The configured logger, which also has a `notice()` method for the
             [`NOTICE_LEVEL`][geotrax.utils.logging_utils.NOTICE_LEVEL].
+
+    Raises:
+        SystemExit: The log file given by `log_path` cannot be written.
 
     Examples:
         ```python
@@ -126,20 +132,27 @@ def setup_logger(name: str, verbose: bool = False, log_path: str | Path | None =
     if not dry_run:
         run_id = f"{datetime.now():%Y%m%d_%H%M%S}_{os.getpid()}"
         stage_filename = f"{name.split('.')[-1]}_{run_id}.log"
-        if log_path is None:
-            log_filepath = default_log_dir() / stage_filename
+        try:
+            if log_path is None:
+                log_filepath = default_log_dir() / stage_filename
+            else:
+                log_path = Path(log_path)
+                treat_as_dir = log_path.is_dir() or (
+                    not log_path.exists() and log_path.suffix.lower() not in LOG_FILE_SUFFIXES
+                )
+                log_filepath = log_path / stage_filename if treat_as_dir else log_path
+            log_filepath.parent.mkdir(parents=True, exist_ok=True)
+            file_handler = logging.FileHandler(log_filepath, encoding='utf-8')
+        except (OSError, RuntimeError) as e:
+            if log_path is not None:
+                logger.critical(f"Cannot write the log to '{log_path}': {e}. Choose another place with --log-path.")
+                sys.exit(1)
+            logger.warning(f"Cannot write to the default log folder ({e}), so no log file is kept. Choose a folder with --log-path.")
         else:
-            log_path = Path(log_path)
-            treat_as_dir = log_path.is_dir() or (
-                not log_path.exists() and log_path.suffix.lower() not in LOG_FILE_SUFFIXES
-            )
-            log_filepath = log_path / stage_filename if treat_as_dir else log_path
-        log_filepath.parent.mkdir(parents=True, exist_ok=True)
-        file_handler = logging.FileHandler(log_filepath)
-        file_handler.setFormatter(file_formatter)
-        file_handler.setLevel(logging.INFO)
-        logger.addHandler(file_handler)
-        print(f"Saving logs to: {log_filepath}")  # console-only notice; not written to the log file itself
+            file_handler.setFormatter(file_formatter)
+            file_handler.setLevel(logging.INFO)
+            logger.addHandler(file_handler)
+            print(f"Saving logs to: {log_filepath}")  # console-only notice; not written to the log file itself
 
     logger._original_formatters = {h: h.formatter for h in logger.handlers}  # used by suppress/restore_logging_format in check_dataset.py
 

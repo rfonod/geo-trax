@@ -247,3 +247,54 @@ def test_log_path_to_an_existing_file_is_used_verbatim_whatever_its_suffix(tmp_p
         assert target.is_file()
     finally:
         _cleanup(logger)
+
+
+def test_a_notice_names_the_function_that_logged_it():
+    logger = logging.getLogger('geotrax.test_notice_origin')
+    logger.setLevel(logging.INFO)
+    records = []
+    handler = logging.Handler()
+    handler.emit = records.append
+    logger.addHandler(handler)
+    try:
+        logger.notice('message')
+        logger.info('message')
+    finally:
+        _cleanup(logger)
+    notice, info = records
+    assert (notice.module, notice.funcName) == (info.module, info.funcName)
+    assert notice.funcName == 'test_a_notice_names_the_function_that_logged_it'
+
+
+def test_the_log_file_is_utf8_whatever_the_locale(tmp_path):
+    logger = setup_logger('geotrax.test_encoding', log_path=tmp_path / 'run.log')
+    try:
+        file_handler = next(h for h in logger.handlers if isinstance(h, logging.FileHandler))
+        assert file_handler.encoding == 'utf-8'
+        logger.info('Downloading \u2192 cache')
+    finally:
+        _cleanup(logger)
+    assert 'Downloading \u2192 cache' in (tmp_path / 'run.log').read_text(encoding='utf-8')
+
+
+@pytest.mark.parametrize('error', [PermissionError('read-only'), RuntimeError('no home directory')])
+def test_an_unwritable_default_log_folder_does_not_stop_the_run(monkeypatch, capsys, error):
+    def no_folder():
+        raise error
+
+    monkeypatch.setattr(logging_utils, 'default_log_dir', no_folder)
+    logger = setup_logger('geotrax.test_no_log_folder')
+    try:
+        assert not any(isinstance(h, logging.FileHandler) for h in logger.handlers)
+    finally:
+        _cleanup(logger)
+    assert '--log-path' in capsys.readouterr().err
+
+
+def test_an_unwritable_log_path_is_an_error(tmp_path, capsys):
+    (tmp_path / 'file').touch()
+    with pytest.raises(SystemExit) as exc:
+        setup_logger('geotrax.test_bad_log_path', log_path=tmp_path / 'file' / 'run.log')
+    _cleanup(logging.getLogger('geotrax.test_bad_log_path'))
+    assert exc.value.code == 1
+    assert str(tmp_path / 'file' / 'run.log') in capsys.readouterr().err

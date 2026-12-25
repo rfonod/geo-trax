@@ -33,7 +33,7 @@ Examples:
    python tools/find_source_id.py 2022-10-04_A/2022-10-04_A_AM1.csv 5
 
 2. Use custom PROCESSED folder location:
-   python tools/find_source_id.py dataset.csv 12 --processed-folder /path/to/PROCESSED/
+   python tools/find_source_id.py 2022-10-04_A_AM1.csv 12 --processed-folder /path/to/PROCESSED/
 
 3. Trace vehicle from different aggregated dataset:
    python tools/find_source_id.py 2022-10-05_B/2022-10-05_B_PM3.csv 27
@@ -67,16 +67,15 @@ from pathlib import Path
 
 import pandas as pd
 
-from geotrax.aggregate import trace_dataset_vehicle
+from geotrax.aggregate import find_source_video, get_clip_folder, trace_dataset_vehicle
 from geotrax.utils.cli_utils import DEFAULT_CFG
 from geotrax.utils.config_utils import load_config
-from geotrax.utils.constants import VIDEO_FORMATS
 from geotrax.utils.file_utils import DEFAULT_OUTPUT
 from geotrax.utils.logging_utils import setup_logger
 
 
 def find_source_id(dataset_filepath: Path, vehicle_id: int, logger: logging.Logger,
-                   processed_folder: Path | None = None, folder_name: str = None) -> tuple:
+                   processed_folder: Path | None = None, output_cfg: dict | None = None) -> tuple:
     """
     Find the original vehicle ID extracted from the source video from the dataset ID.
 
@@ -86,6 +85,10 @@ def find_source_id(dataset_filepath: Path, vehicle_id: int, logger: logging.Logg
     if not dataset_filepath.exists():
         logger.error(f"Input folder '{dataset_filepath}' does not exist.")
         return None, None
+    if dataset_filepath.stem.count('_') < 2:
+        logger.critical(f"'{dataset_filepath.name}' is not named '<date>_<location>_<session>.csv', as 'geotrax aggregate' "
+                        f"names its files, so its group of source results cannot be determined.")
+        sys.exit(1)
 
     # Get the PROCESSED folder
     processed_folder = get_processed_folder(dataset_filepath, processed_folder, logger)
@@ -97,23 +100,20 @@ def find_source_id(dataset_filepath: Path, vehicle_id: int, logger: logging.Logg
         logger.warning(f"Vehicle ID {vehicle_id} not found in the dataset.")
         return None, None
 
-    date, _, flight_session = dataset_filepath.stem.split('_')[0:3]
-    folder = folder_name or DEFAULT_OUTPUT['folder']
+    output_cfg = output_cfg or DEFAULT_OUTPUT
+    folder = output_cfg.get('folder', DEFAULT_OUTPUT['folder'])
     source_results, source_id = trace_dataset_vehicle(processed_folder, dataset_filepath.stem, vehicle_id, folder, logger)
     if source_results is None:
         logger.warning(f"No georeferenced results in '{processed_folder}' contain dataset vehicle ID {vehicle_id}.")
         return None, None
 
-    clip_dir = source_results.parents[1]
-    source_video = next(
-        (p for p in clip_dir.glob(source_results.stem + '.*') if p.suffix.lower() in VIDEO_FORMATS),
-        clip_dir / (source_results.stem + '.MP4'),
-    )
+    clip_folder = get_clip_folder(source_results, folder)
+    source_video = find_source_video(source_results, output_cfg)
     logger.notice(
-        f"Date     : {date}\n"
-        f"Drone ID : {source_results.parents[2].name}\n"
-        f"Session  : {flight_session}\n"
-        f"Video ID : {source_results.stem}\n"
+        f"Date     : {clip_folder.parents[1].name}\n"
+        f"Drone ID : {clip_folder.parent.name}\n"
+        f"Session  : {clip_folder.name}\n"
+        f"Video ID : {source_video.stem}\n"
         f"Vehicle ID (dataset) : {vehicle_id}\n"
         f"Vehicle ID (video)   : {source_id}\n"
         f"{source_video}\n"
@@ -128,7 +128,7 @@ def get_processed_folder(source: Path, processed_folder: Path | None, logger: lo
     Get the processed folder from the provided path or use the default folder structure.
     """
     if processed_folder is None:
-        processed_folder = source.parent
+        processed_folder = source.absolute().parent
 
         while processed_folder != processed_folder.parent:
             if processed_folder.name == 'DATASET':
@@ -169,8 +169,7 @@ def main() -> None:
     logger = setup_logger(Path(__file__).stem, verbose=not args.quiet, log_path=args.log_path)
 
     out_cfg = load_config(args.cfg, logger).get('output', DEFAULT_OUTPUT)
-    folder_name = out_cfg.get('folder', DEFAULT_OUTPUT['folder'])
-    find_source_id(args.dataset_filepath, args.vehicle_id, logger, processed_folder=args.processed_folder, folder_name=folder_name)
+    find_source_id(args.dataset_filepath, args.vehicle_id, logger, processed_folder=args.processed_folder, output_cfg=out_cfg)
 
 
 if __name__ == '__main__':

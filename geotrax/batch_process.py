@@ -129,6 +129,10 @@ Georeferencing Options:
                           Defaults to cfg -> georef -> matching -> detector_name.
     --geo-device, -gdev <str> : Torch device for the learning-based detectors/matchers (auto, cpu, cuda,
                           mps); ignored by the classical detectors. Defaults to cfg -> georef -> matching -> device.
+    --geo-refine / --no-geo-refine : Refine each registration by guided matching over the whole frame.
+                          Defaults to cfg -> georef -> refinement -> enabled.
+    --geo-distortion <choice>      : Lens distortion of the drone camera in the refined registration: none,
+                          estimate, or auto. Defaults to cfg -> georef -> distortion -> mode.
 
 Visualization Options:
     --save / --no-save, -s  : Save the annotated output video to file.
@@ -168,6 +172,15 @@ Visualization Options:
                           Defaults to cfg -> visualization -> tail_length.
     --line-width, -lw <int> : Bounding-box and track stroke width [px]; [1, inf).
                           Defaults to cfg -> visualization -> line_width.
+    --heading-smoothing, -hsm <int> : Smoothing window [frames] of the heading in modes 3 and 4.
+                          Defaults to cfg -> visualization -> heading_smoothing.
+    --heading-min-speed, -hms <float> : Speed [px/frame] below which modes 3 and 4 keep the last heading.
+                          Defaults to cfg -> visualization -> heading_min_speed.
+    --edge-clip-margin, -ecm <float> : Distance [px] from a frame edge within which modes 3 and 4 clip
+                          the rotated box to its visible part.
+                          Defaults to cfg -> visualization -> edge_clip_margin.
+    --edge-clip-smoothing, -ecs <float> : Smoothing window [frames] of that clipping; 0 disables it.
+                          Defaults to cfg -> visualization -> edge_clip_smoothing.
 
 Plotting Options:
     --plot-save / --no-plot-save, -ps  : Save plots as PDF files.
@@ -202,7 +215,7 @@ Examples:
         geotrax batch data/video.mp4 --viz-only --save --show-lanes --viz-mode 1
 
   5. Re-run georeferencing only with a forced homography recompute:
-        geotrax batch data/video.mp4 --geo-only -orf --recompute
+        geotrax batch data/video.mp4 --geo-only -orf path/to/orthophotos --recompute
 
   6. Batch-process a directory, overwrite all existing results without prompts, save videos:
         geotrax batch path/to/PROCESSED/ --overwrite --yes
@@ -216,8 +229,9 @@ Examples:
             --exclude-patterns test tmp --no-geo
 
 Notes:
-  - Skip-if-exists: each stage silently skips if its output file already exists. Use
-    --overwrite (with optional --yes) to force re-execution of any stage.
+  - Skip-if-exists: each stage is skipped, with a warning, if its output file already exists. Use
+    --overwrite (with optional --yes) to force re-execution of any stage. Of several --viz-mode
+    videos, only the missing ones are rendered.
   - Stage dependencies: georeferencing and visualization both require .txt tracking results.
     A video in which nothing was detected has none; it is recorded as such and counts as done,
     not failed. A video that was never extracted fails --geo-only and --viz-only.
@@ -232,12 +246,13 @@ Notes:
 import argparse
 import logging
 import sys
+from functools import partial
 from pathlib import Path
 
 from tqdm import tqdm
 
 from geotrax.extract import add_processing_args, detect_track_stabilize
-from geotrax.georeference import add_georeferencing_args, georeference
+from geotrax.georeference import add_georeferencing_args, georeference, protect_other_files
 from geotrax.plot import add_plotting_args, default_plot_args, generate_plots
 from geotrax.utils.cli_utils import add_cfg_arg, add_common_args, finalize_cli_args
 from geotrax.utils.config_utils import load_config, sync_args_with_config
@@ -246,6 +261,7 @@ from geotrax.utils.file_utils import (
     DEFAULT_OUTPUT,
     check_if_results_exist,
     determine_suffix_and_fourcc,
+    is_sidecar_file,
     no_vehicles_detected,
     output_folder_exclusion,
 )
@@ -273,7 +289,10 @@ def process_input(args: argparse.Namespace, logger: logging.Logger) -> None:
     input_path = args.input
     if not input_path.exists():
         logger.critical(f"File or directory '{input_path}' not found.")
-        return
+        sys.exit(1)
+    if input_path.is_file() and input_path.suffix.lower() not in VIDEO_FORMATS:
+        logger.critical(f"'{input_path}' is not a video file ({', '.join(sorted(VIDEO_FORMATS))}) or a folder.")
+        sys.exit(1)
 
     # Each stage re-runs this reconciliation on its own config load; doing it here too gives the
     # orchestrator itself (directory scan, output paths) the same effective values.
@@ -297,9 +316,9 @@ def process_input(args: argparse.Namespace, logger: logging.Logger) -> None:
         args.folders_exclude.append(output_folder_name)
         logger.info(f"Excluding the configured output folder '{output_folder_name}' from the video scan.")
 
-    failed = []
+    failed, plotting_failed, interrupted = [], False, False
     try:
-        if input_path.is_file() and input_path.suffix.lower() in VIDEO_FORMATS:
+        if input_path.is_file():
             if not process_file(input_path, args, logger, out_cfg):
                 failed.append(input_path)
         elif input_path.is_dir():
@@ -328,32 +347,40 @@ def process_input(args: argparse.Namespace, logger: logging.Logger) -> None:
                 if not process_file(file, args, logger, out_cfg):
                     failed.append(file)
                 pbar.update(1)
+            pbar.close()
+
+            plotting_enabled = args.plot_save is not False or args.plot_show is not False
+            if plotting_enabled and not args.viz_only and not args.geo_only:
+                try:
+                    run_plotting(input_path, args, logger, files_to_process)
+                except (Exception, SystemExit) as e:
+                    logger.error(f"Plotting failed for '{input_path}': {e!r}")
+                    plotting_failed = True
     except KeyboardInterrupt:
         logger.error("Batch processing interrupted by user.")
         interrupted = True
-    else:
-        interrupted = False
-        plotting_enabled = args.plot_save is not False or args.plot_show is not False
-        if plotting_enabled and not args.viz_only and not args.geo_only and input_path.is_dir():
-            run_plotting(input_path, args, logger)
 
     if failed:
         listed = '\n  '.join(str(file) for file in failed)
         logger.error(f"{len(failed)} video(s) could not be processed:\n  {listed}")
     if interrupted:
         sys.exit(130)
-    if failed:
+    if failed or plotting_failed:
         sys.exit(1)
 
 
-def run_plotting(path: Path, args: argparse.Namespace, logger: logging.Logger) -> None:
+def run_plotting(path: Path, args: argparse.Namespace, logger: logging.Logger, videos: list | None = None) -> None:
     """
     Run the plotting function for the given path.
+
+    For a directory, ``videos`` are the videos of this run, in nested folders too: plotting on its own
+    looks only at the files lying directly in a directory.
     """
     logger.info(f"Generating plots for: '{path}'")
     if not args.dry_run:
         plot_args = default_plot_args(
             input=path,
+            videos=videos,
             save=args.plot_save,
             show=args.plot_show,
             cfg=args.cfg,
@@ -384,9 +411,20 @@ def process_file(file: Path, args: argparse.Namespace, logger: logging.Logger, o
     SystemExit derives from BaseException, so it would otherwise pass straight through here and
     through the KeyboardInterrupt handler in process_input, abandoning every remaining video and
     the final plotting pass. A genuine Ctrl+C still propagates.
+
+    When georeferencing is requested, its output paths are checked before the first stage, so that a
+    video whose results would overwrite its flight log or its tracks fails before the long extraction,
+    not after.
+
+    Georeferencing may replace ``args.ref_frame`` with the frame recorded for this video; it gets its
+    requested value back at the end, since the same args serve every later video.
     """
+    requested_ref_frame = getattr(args, 'ref_frame', None)
     try:
         logger.info(f"Processing: '{file}'")
+        if not args.viz_only and not args.no_geo and not args.plot_only:
+            protect_other_files(file, out_cfg, logger)
+
         if not args.viz_only and not args.geo_only and not args.plot_only:
             process_step(file, args, logger, ACTION_EXTRACT, detect_track_stabilize, out_cfg)
 
@@ -394,7 +432,7 @@ def process_file(file: Path, args: argparse.Namespace, logger: logging.Logger, o
             process_step(file, args, logger, ACTION_GEOREF, georeference, out_cfg)
 
         if (args.save is not False or args.show is not False) and not args.plot_only and not args.geo_only:
-            process_step(file, args, logger, ACTION_VISUALIZE, visualize_results, out_cfg)
+            process_step(file, args, logger, ACTION_VISUALIZE, partial(visualize_missing_modes, out_cfg=out_cfg), out_cfg)
 
         if (args.plot_save is not False or args.plot_show is not False) and not args.viz_only and not args.geo_only and not args.input.is_dir():
             if no_vehicles_detected(file, out_cfg):
@@ -408,6 +446,8 @@ def process_file(file: Path, args: argparse.Namespace, logger: logging.Logger, o
     except Exception as e:
         logger.error(f"Error with {file}: {e}")
         return False
+    finally:
+        args.ref_frame = requested_ref_frame
 
     return True
 
@@ -421,6 +461,40 @@ def process_step(file: Path, args: argparse.Namespace, logger: logging.Logger, a
         if not args.dry_run:
             args.source = file
             func(args, logger)
+
+
+def missing_viz_modes(file: Path, args: argparse.Namespace, logger: logging.Logger, out_cfg: dict = None) -> list:
+    """
+    Return the requested visualization modes without an annotated video.
+
+    With --no-save, that is all of them: a preview alone neither replaces nor needs a saved video.
+    """
+    viz_modes = resolve_viz_modes(args, logger)
+    if args.save is False:
+        return viz_modes
+    suffix = determine_suffix_and_fourcc()[0]
+    return [mode for mode in viz_modes if not check_if_results_exist(file, "visualized", mode, suffix, output_cfg=out_cfg)[0]]
+
+
+def visualize_missing_modes(args: argparse.Namespace, logger: logging.Logger, out_cfg: dict = None) -> None:
+    """
+    Visualize a video in the requested modes, or without --overwrite only in those not rendered yet.
+
+    ``args.viz_mode`` gets its requested value back, since the same args serve every later video.
+    """
+    requested_modes = args.viz_mode
+    if not args.overwrite:
+        viz_modes, missing = resolve_viz_modes(args, logger), missing_viz_modes(args.source, args, logger, out_cfg)
+        if len(missing) < len(viz_modes):
+            logger.warning(
+                f"'{args.source}' - Keeping the existing annotated video of mode {', '.join(str(m) for m in viz_modes if m not in missing)} "
+                f"(overwrite not allowed) and rendering mode {', '.join(map(str, missing))}."
+            )
+        args.viz_mode = missing
+    try:
+        visualize_results(args, logger)
+    finally:
+        args.viz_mode = requested_modes
 
 
 def filter_files_to_process(
@@ -437,12 +511,15 @@ def filter_files_to_process(
     ('geotrax batch D1/results/') would otherwise ingest the annotated '<stem>_mode_<N>.mp4'
     videos lying directly inside it as new inputs. It is resolved first, since the name of '.' is
     empty. *output_dir* is an absolute, shared output folder; it is matched by resolved path
-    rather than by name, so only that one directory is skipped.
+    rather than by name, so only that one directory is skipped. The '._*' files that macOS writes
+    next to the videos on some drives are left out as well.
     """
     excluded_folders = set(args.folders_exclude or [])
     root_name = (root.resolve().name,) if root else ()
     filtered_files = []
     for file in files:
+        if is_sidecar_file(file):
+            continue
         try:
             scanned_parts = root_name + file.relative_to(root).parent.parts if root else file.parent.parts
         except ValueError:
@@ -494,20 +571,19 @@ def should_process_file(file: Path, args: argparse.Namespace, logger: logging.Lo
         csv_exists = check_if_results_exist(file, "georeferenced", output_cfg=out_cfg)[0]
         return handle_existing_results(file, args, logger, csv_exists, action)
     # Results count as present only if every mode the visualizer will render exists
-    suffix = determine_suffix_and_fourcc()[0]
-    viz_modes = resolve_viz_modes(args, logger)
-    vid_exists = all(check_if_results_exist(file, "visualized", mode, suffix, output_cfg=out_cfg)[0] for mode in viz_modes)
-    return handle_existing_results(file, args, logger, vid_exists, action)
+    return handle_existing_results(file, args, logger, not missing_viz_modes(file, args, logger, out_cfg), action)
 
 
 def handle_existing_results(file: Path, args: argparse.Namespace, logger: logging.Logger, exists: bool, action: str) -> bool:
     """
     Handle existing results based on user input and overwrite options.
+
+    A --dry-run overwrites nothing, so it lists the stage without asking.
     """
     if exists and not args.overwrite:
         logger.warning(f"'{file}' - {action} results already exist and overwrite not allowed.")
         return False
-    elif exists and args.overwrite and not args.yes:
+    elif exists and args.overwrite and not args.yes and not args.dry_run:
         user_input = input(f"{BColors.BOLD}Overwrite {action} results for: '{file}'? [y/n]: {BColors.ENDC}").lower()
         return user_input == 'y'
     return True
@@ -562,9 +638,18 @@ def _build_parser() -> tuple:
 def parse_cli_args() -> argparse.Namespace:
     """
     Parse command-line arguments.
+
+    Each --*-only flag switches off the stages that the others select, and --no-geo the one stage
+    that --geo-only leaves, so such a combination would run nothing; it is reported as a usage error.
     """
     parser, cfg_paths = _build_parser()
-    return finalize_cli_args(parser, cfg_paths)
+    args = finalize_cli_args(parser, cfg_paths)
+    only = [flag for flag in ('--viz-only', '--geo-only', '--plot-only') if getattr(args, flag[2:].replace('-', '_'))]
+    if len(only) > 1:
+        parser.error(f"{' and '.join(only)} cannot be combined: each skips the stages the other runs.")
+    if args.geo_only and args.no_geo:
+        parser.error('--geo-only and --no-geo cannot be combined: together they leave no stage to run.')
+    return args
 
 
 def main() -> None:

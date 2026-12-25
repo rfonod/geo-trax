@@ -33,7 +33,7 @@ The plotting flags carry a `--plot-` prefix so that `geotrax batch` accepts them
 | Speed and acceleration distributions, separately and jointly | georeferenced results |
 | Class distribution | georeferenced results |
 | Vehicle length and width distributions | georeferenced results (meters), else tracks (pixels) |
-| Speed and acceleration of one vehicle over time, instead of the distributions | `--id <vehicle ID>` and georeferenced results |
+| Speed and acceleration of one vehicle over time, instead of the distributions | `--id <vehicle ID>` and georeferenced results; points without a valid timestamp are left out |
 
 <figure markdown="span">
   [![Trajectories drawn over the orthophoto of an intersection, next to charts of speed, acceleration, vehicle counts and vehicle length per class](../images/plot/examples.webp)](../images/plot/examples.webp)
@@ -48,6 +48,8 @@ With a folder and `--plot-aggregate`, all videos that share a location ID are dr
 
 ## Output
 
-Plots are saved as PDF files in `plots/` inside the output folder (default `results/plots/`); `--plot-show` opens them in a window instead of, or as well as, saving them. Result files whose name contains any string in [`plotting.skip_filenames_with`](../reference/config/plotting.md#plotting.skip_filenames_with) are ignored.
+Plots are saved as PDF files in `plots/` inside the output folder (default `results/plots/`); `--plot-show` opens them in a window instead of, or as well as, saving them. In a folder, files whose name contains any string in [`plotting.skip_filenames_with`](../reference/config/plotting.md#plotting.skip_filenames_with) and files that hold no trajectories, such as flight logs or unrelated text files, are ignored.
+
+A file in a folder that cannot be plotted is reported and does not stop the others; the command then exits with status 1.
 
 All options are in the [CLI reference](../reference/cli/plot.md).

@@ -106,6 +106,7 @@ Notes:
 """
 
 import argparse
+import contextlib
 import logging
 import shutil
 import sys
@@ -140,6 +141,10 @@ def visualize_results(args: argparse.Namespace, logger: logging.Logger) -> None:
 
     A video in which extraction detected no vehicles has no tracks file; it is reported and left
     without an annotated video rather than treated as an error (see file_utils.no_vehicles_detected).
+    An error while drawing one mode does not stop the other modes, but the command then exits 1.
+
+    ``args.viz_mode`` holds the mode being rendered and gets its requested value back however the
+    rendering ends, since ``geotrax batch`` passes the same args on to every later video.
     """
     # load_config_all() has already reconciled the CLI flags with the config in both directions
     # (see sync_args_with_config), so args and config agree and either can be read from here on.
@@ -154,35 +159,41 @@ def visualize_results(args: argparse.Namespace, logger: logging.Logger) -> None:
     class_names = config['class_names']
     viz_config = config['visualization']
 
-    viz_modes = normalize_viz_modes(args.viz_mode, logger)
+    requested_modes = args.viz_mode
+    viz_modes = normalize_viz_modes(requested_modes, logger)
     stab_anchor = resolve_stab_anchor(args, out_cfg, logger)
-    for viz_mode in viz_modes:
-        args.viz_mode = viz_mode
-        tracks_txt_filepath, transforms_filepath, tracks_csv_filepath = get_and_verify_filepaths(args, logger, out_cfg)
-        tracks, tracks_plotting = read_tracks(tracks_txt_filepath, class_names, args, logger)
-        transforms = read_transforms(transforms_filepath, logger)
-        speed_lane_data = read_georeferenced_results(tracks_csv_filepath, tracks, logger)
-        vid_reader, vid_writer, vid_path, pbar = initialize_streams(args, logger, out_cfg)
+    failed_modes = []
+    try:
+        for viz_mode in viz_modes:
+            args.viz_mode = viz_mode
+            tracks_txt_filepath, transforms_filepath, tracks_csv_filepath = get_and_verify_filepaths(args, logger, out_cfg)
+            tracks, tracks_plotting = read_tracks(tracks_txt_filepath, args, logger)
+            transforms = read_transforms(transforms_filepath, logger)
+            speed_lane_data = read_georeferenced_results(tracks_csv_filepath, tracks, logger)
+            vid_reader, vid_writer, vid_path, pbar = initialize_streams(args, logger, out_cfg)
 
-        frame_num = 0
-        status = 'interrupted'
-        try:
-            for frame_num, annotated_frame in process_frames(tracks, tracks_plotting, transforms, speed_lane_data, vid_reader, pbar, class_names, viz_config, stab_anchor, args, logger):
-                if args.show:
-                    display_frame(annotated_frame, frame_num, logger)
-                if args.save:
-                    save_frame(vid_writer, annotated_frame, logger)
-            status = 'done'
-        except SystemExit:
-            status = 'failed'
-            raise
-        except Exception as e:
-            status = 'failed'
-            logger.error(f"An error occurred: {e}")
-        finally:
-            finalize_video(vid_reader, vid_writer, vid_path, pbar, frame_num, args.show, status, logger)
-
-    args.viz_mode = viz_modes
+            frame_num = 0
+            status = 'interrupted'
+            try:
+                for frame_num, annotated_frame in process_frames(tracks, tracks_plotting, transforms, speed_lane_data, vid_reader, pbar, class_names, viz_config, stab_anchor, args, logger):
+                    if args.show:
+                        display_frame(annotated_frame, frame_num, logger)
+                    if args.save:
+                        save_frame(vid_writer, annotated_frame, logger)
+                status = 'done'
+            except SystemExit:
+                status = 'failed'
+                raise
+            except Exception as e:
+                status = 'failed'
+                failed_modes.append(viz_mode)
+                logger.error(f"Rendering '{args.source}' in mode {viz_mode} failed: {type(e).__name__}: {e}")
+            finally:
+                finalize_video(vid_reader, vid_writer, vid_path, pbar, frame_num, args.show, status, logger)
+    finally:
+        args.viz_mode = requested_modes
+    if failed_modes:
+        sys.exit(1)
 
 
 def resolve_viz_modes(args: argparse.Namespace, logger: logging.Logger) -> list:
@@ -259,8 +270,12 @@ def process_frames(tracks: pd.DataFrame, tracks_plotting: pd.DataFrame, transfor
     Process the video frames and annotate them with tracking results.
 
     Mode 2 and the trajectory preview draw stabilized coordinates, so their background is the
-    stabilization reference frame ``stab_anchor`` (see ``resolve_stab_anchor``).
+    stabilization reference frame ``stab_anchor`` (see ``resolve_stab_anchor``). The preview leaves
+    out the classes of ``args.class_filter``, like the annotated frames.
+
+    Raises ValueError when no frame of the video lies in the frame range.
     """
+    any_annotated = False
     track_history = defaultdict(list)
     frame_num = 0
     viz_phase = args.plot_trajectories  # 0: normal processing phase, 1: trajectory plotting phase
@@ -281,6 +296,8 @@ def process_frames(tracks: pd.DataFrame, tracks_plotting: pd.DataFrame, transfor
     if args.viz_mode == 2 or (viz_phase and tracks_plotting is not None):
         ref_frame = read_frame_at(cap, stab_anchor, logger)
     if viz_phase and tracks_plotting is not None:
+        if args.class_filter:
+            tracks_plotting = tracks_plotting[~tracks_plotting[3].isin(args.class_filter)]
         trajectory_frame = plot_trajectories(ref_frame.copy(), tracks_plotting, args.cut_frame_left, args.cut_frame_right, viz_config)
 
     while True:
@@ -329,12 +346,19 @@ def process_frames(tracks: pd.DataFrame, tracks_plotting: pd.DataFrame, transfor
 
         annotated_frame = annotate_frame(frame, frame_num, tracks_frame, track_history, class_names, speed_lane_frame, viz_config, args, logger, Hinv)
         yield frame_num, annotated_frame
+        any_annotated = True
 
         if args.cut_frame_right is not None and frame_num >= args.cut_frame_right:
             break
 
         frame_num += 1
         pbar.update()
+
+    if not any_annotated:
+        raise ValueError(
+            f"no frame of the video lies in the range cut_frame_left={args.cut_frame_left} to "
+            f"cut_frame_right={args.cut_frame_right}"
+        )
 
 
 def get_and_verify_filepaths(args: argparse.Namespace, logger: logging.Logger, output_cfg: dict = None) -> tuple:
@@ -368,7 +392,7 @@ def get_and_verify_filepaths(args: argparse.Namespace, logger: logging.Logger, o
     return tracks_txt_filepath, transforms_filepath, tracks_csv_filepath
 
 
-def read_tracks(tracks_txt_filepath: Path, class_names: dict, args: argparse.Namespace, logger: logging.Logger) -> tuple:
+def read_tracks(tracks_txt_filepath: Path, args: argparse.Namespace, logger: logging.Logger) -> tuple:
     """
     Read the tracking results from the text file.
     """
@@ -376,7 +400,7 @@ def read_tracks(tracks_txt_filepath: Path, class_names: dict, args: argparse.Nam
     tracks = pd.read_csv(tracks_txt_filepath, header=None, delimiter=delimiter)
 
     if args.viz_mode in (3, 4):
-        return read_tracks_oriented(tracks, tracks_txt_filepath, class_names, args, logger)
+        return read_tracks_oriented(tracks, tracks_txt_filepath, args, logger)
 
     # is_interpolated is always the last column: col 14 (stab, 15-col) or col 10 (no-stab, 11-col)
     if tracks.shape[1] in (11, 15):
@@ -407,10 +431,6 @@ def read_tracks(tracks_txt_filepath: Path, class_names: dict, args: argparse.Nam
     if is_interpolated is not None:
         tracks[tracks.shape[1]] = is_interpolated
 
-    if len(class_names) < tracks[6].max() + 1:
-        logger.error(f"At least {tracks[6].max() + 1} class names must be provided. Current class names defined for the used model are {class_names.values()}.")
-        sys.exit(1)
-
     return tracks, tracks_plotting
 
 
@@ -432,7 +452,7 @@ def _estimate_fallback_dims(tracks: pd.DataFrame) -> tuple:
     return q25['l'], q25['w']
 
 
-def read_tracks_oriented(tracks: pd.DataFrame, tracks_txt_filepath: Path, class_names: dict, args: argparse.Namespace, logger: logging.Logger) -> tuple:
+def read_tracks_oriented(tracks: pd.DataFrame, tracks_txt_filepath: Path, args: argparse.Namespace, logger: logging.Logger) -> tuple:
     """
     Build the slim per-row layout for the rotated box modes (3 and 4).
 
@@ -455,7 +475,7 @@ def read_tracks_oriented(tracks: pd.DataFrame, tracks_txt_filepath: Path, class_
     """
     if tracks.shape[1] < 14:
         logger.error(
-            f"Visualization mode 3 requires stabilized tracks with dimension estimates (14 columns) "
+            f"Visualization mode {getattr(args, 'viz_mode', 3)} requires stabilized tracks with dimension estimates (14 columns) "
             f"in: '{tracks_txt_filepath}'. Re-run the extraction stage ('geotrax extract') with "
             f"stabilization enabled."
         )
@@ -508,10 +528,6 @@ def read_tracks_oriented(tracks: pd.DataFrame, tracks_txt_filepath: Path, class_
     # frame detection noise that makes a partially-visible box jump between shapes, while preserving
     # the genuine shrink as the vehicle leaves the frame.
     oriented[[10, 11]] = _smooth_clip_dims(oriented, getattr(args, 'edge_clip_smoothing', 5))
-
-    if len(class_names) < oriented[6].max() + 1:
-        logger.error(f"At least {oriented[6].max() + 1} class names must be provided. Current class names defined for the used model are {class_names.values()}.")
-        sys.exit(1)
 
     return oriented, tracks_plotting
 
@@ -604,13 +620,24 @@ def read_transforms(transforms_filepath: Path, logger: logging.Logger) -> dict:
 def read_georeferenced_results(tracks_csv_filepath: Path, tracks: pd.DataFrame, logger: logging.Logger) -> pd.DataFrame:
     """
     Read the georeferenced tracking results from the CSV file.
+
+    A vehicle listed in a frame in which the tracks do not have it means that the CSV was computed
+    from an earlier extraction, whose IDs belong to other vehicles; this is reported.
     """
     if tracks_csv_filepath is None:
         return None
 
     georeferenced_data = pd.read_csv(tracks_csv_filepath)
     if 'Frame_Number' in georeferenced_data.columns:
-        georeferenced_data.rename(columns={'Frame_Number': 'Frame_ID'}, inplace=True)
+        georeferenced_data = georeferenced_data.rename(columns={'Frame_Number': 'Frame_ID'})
+        listed = pd.MultiIndex.from_frame(georeferenced_data[['Frame_ID', 'Vehicle_ID']])
+        n_unknown = int((~listed.isin(pd.MultiIndex.from_arrays([tracks[0], tracks[1]]))).sum())
+        if n_unknown:
+            logger.warning(
+                f"{n_unknown} of {len(listed)} rows in '{tracks_csv_filepath}' match no tracked vehicle, so the file "
+                f"seems to come from an earlier extraction and its speeds and lanes may be shown for the wrong "
+                f"vehicles. Re-run 'geotrax georeference' (or 'geotrax batch --geo-only --overwrite')."
+            )
     elif 'Timestamp' in georeferenced_data.columns:
         start_frame = int(tracks[0].min())
         csv_timestamps = sorted(georeferenced_data['Timestamp'].unique())
@@ -792,7 +819,7 @@ def annotate_frame(frame: np.ndarray, frame_num: int, tracks_frame: pd.DataFrame
             if track_id not in {None, -1}:
                 label_parts.append(f'id:{track_id}')
             if args.show_class_names:
-                label_parts.append(class_names[c])
+                label_parts.append(class_names.get(c, str(int(c))))
             if not args.hide_speed and speed is not None:
                 label_parts.append(f'{speed} {args.speed_unit}')
             if args.show_lanes and lane is not None:
@@ -982,16 +1009,22 @@ def display_frame(annotated_frame: np.ndarray, frame_num: int, logger: logging.L
     """
     Display the annotated frame.
 
-    The frame counter and key hint are drawn on a copy, so they never reach the saved video.
+    The frame counter and key hint are drawn on a copy, so they never reach the saved video. Exits 1
+    when OpenCV cannot open a window, as with a build that has no GUI support.
     """
     annotated_frame = annotated_frame.copy()
     cv2.putText(annotated_frame, f'Frame {frame_num:05d}', org=(20, 50),
                     fontFace=cv2.FONT_HERSHEY_SIMPLEX, fontScale=1.5, thickness=2, color=(0, 255, 100))
     cv2.putText(annotated_frame, '(Press <q> to stop)', org=(375, 50),
         fontFace=cv2.FONT_HERSHEY_SIMPLEX, fontScale=1.5, thickness=2, color=(0, 125, 255))
-    cv2.imshow("YOLOv8 Tracking", annotated_frame)
+    try:
+        cv2.imshow("YOLOv8 Tracking", annotated_frame)
+        key = cv2.waitKey(1)
+    except cv2.error as e:
+        logger.critical(f"Cannot open a preview window; run without it (--no-show), or install an OpenCV build with GUI support: {e}")
+        sys.exit(1)
 
-    if cv2.waitKey(1) == ord('q'):
+    if key == ord('q'):
         logger.warning('Visualization interrupted by user.')
         raise KeyboardInterrupt
 
@@ -1014,6 +1047,7 @@ def finalize_video(vid_reader: cv2.VideoCapture, vid_writer: cv2.VideoWriter, vi
     ``status`` is 'done', 'failed' (an error, including a sys.exit, stopped rendering) or
     'interrupted' (the user pressed q or Ctrl+C). A failed render's partial video is deleted, since batch's skip-if-exists check
     would otherwise treat it as complete and never re-render it; an interrupted one is kept.
+    Closing the preview window may fail where opening it did, which must not hide that error.
     """
     vid_reader.release()
     if vid_writer is not None:
@@ -1026,7 +1060,8 @@ def finalize_video(vid_reader: cv2.VideoCapture, vid_writer: cv2.VideoWriter, vi
         else:
             logger.warning(f"Visualization stopped early; the saved video '{vid_path}' is partial.")
     if show:
-        cv2.destroyAllWindows()
+        with contextlib.suppress(cv2.error):
+            cv2.destroyAllWindows()
     pbar.total = frame_num + 1
     pbar.n = frame_num + 1
     pbar.refresh()

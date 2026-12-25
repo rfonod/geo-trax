@@ -68,6 +68,10 @@ Georeferencing Options:
     --geo-device, -gdev <str>      : Torch device for the learning-based detectors/matchers (auto, cpu, cuda,
                                      mps); ignored by the classical detectors.
                                      Defaults to cfg -> georef -> matching -> device.
+    --geo-refine / --no-geo-refine : Refine each registration by guided matching over the whole frame.
+                                     Defaults to cfg -> georef -> refinement -> enabled.
+    --geo-distortion <choice>      : Lens distortion of the drone camera in the refined registration: none,
+                                     estimate, or auto. Defaults to cfg -> georef -> distortion -> mode.
 
 Examples:
 
@@ -91,8 +95,8 @@ Notes:
     default, EPSG:5186, suits South Korea only; a warning names the site's UTM zone when the CRS
     distorts distances there by more than 1%.
   - Additional options (image matching, CRS, kinematic filtering, etc.) live under cfg -> georef
-    in the pipeline config; apart from the --geo-gpu / --geo-gpu-device-id and
-    --geo-detector / --geo-device overrides, no CLI flags exist for those settings.
+    in the pipeline config; apart from the --geo-* flags above, those settings have no flag of
+    their own and are changed there or with --set.
   - The master frame approach registers reference->master and master->ortho separately, improving homography
     robustness by leveraging a stable high-quality reference image. Use --no-master only when master frames
     are unavailable.
@@ -138,10 +142,12 @@ from geotrax.utils.file_utils import (
     check_if_results_exist,
     detect_delimiter,
     determine_location_id,
+    find_flight_log,
     get_ortho_folder,
     get_output_dir,
     no_vehicles_detected,
     read_recorded_stab_anchor,
+    result_is_flight_log,
 )
 from geotrax.utils.logging_utils import setup_logger
 from geotrax.utils.registration import (
@@ -173,6 +179,12 @@ REGISTRATION_CACHE_VERSION = 1
 # Inlier pairs kept in the refined cache for the coverage check of each video.
 MAX_CACHED_INLIERS = 5000
 
+# What the results lack without a flight log.
+NO_TIMESTAMPS_NOTE = "The results will have no 'Timestamp' column, and 'geotrax aggregate' will skip them."
+
+# Smoothing filters for the speed, as accepted by apply_filter.
+SPEED_FILTERS = ('gaussian', 'savgol')
+
 # Coverage warnings already issued in this process, so a batch warns once per registration and location.
 _coverage_warnings_issued = set()
 
@@ -191,7 +203,9 @@ def georeference(args: argparse.Namespace, logger: logging.Logger) -> None:
     if no_vehicles_detected(args.source, out_cfg):
         logger.warning(f"No vehicles were detected in '{args.source}', so there is nothing to georeference.")
         return
+    protect_other_files(args.source, out_cfg, logger)
     validate_refinement_config(config, logger)
+    validate_filtering_config(config, logger)
 
     n_steps = 8 if args.no_master else 10
     _bar_w = max(10, shutil.get_terminal_size().columns - 88)
@@ -215,6 +229,7 @@ def georeference(args: argparse.Namespace, logger: logging.Logger) -> None:
     geo_source = get_geo_params_source(args.geo_source, ortho_folder, location_id, logger)
     ortho_params = get_ortho_parameters(ortho_folder, location_id, geo_source, config['transformation']['cutout_width_px'], logger)
     ortho_segmentation = get_road_section_lane_geometry(ortho_folder, args.segmentation_folder, location_id, logger)
+    check_lane_numbers(ortho_segmentation, location_id, logger)
     pbar.update()
 
     road = get_road_region(ortho_segmentation, config, ortho_params, location_id, logger)
@@ -292,12 +307,12 @@ def get_tracking_data(source: Path, logger: logging.Logger, output_cfg: dict = N
         sys.exit(1)
     delimiter = detect_delimiter(tracking_data_filepath)
     try:
-        tracks = np.loadtxt(tracking_data_filepath, delimiter=delimiter, dtype=np.float64)
+        tracks = np.loadtxt(tracking_data_filepath, delimiter=delimiter, dtype=np.float64, ndmin=2)
     except Exception as e:
         logger.critical(f"Failed to load tracking data from: '{tracking_data_filepath}' due to: {e}")
         sys.exit(1)
 
-    if tracks.size == 0 or tracks.ndim != 2:
+    if tracks.size == 0:
         logger.critical(f"No valid tracking data found in: '{tracking_data_filepath}'.")
         sys.exit(1)
     elif tracks.shape[1] < 14:
@@ -319,32 +334,60 @@ def get_tracking_data(source: Path, logger: logging.Logger, output_cfg: dict = N
             is_interpolated)                 # is_interpolated (None if not present)
 
 
+def protect_other_files(source: Path, output_cfg: dict | None, logger: logging.Logger) -> None:
+    """
+    Exit 1 when the georeferenced results would overwrite the flight log of the video, its tracks or its
+    stabilization transforms.
+    """
+    if result_is_flight_log(source, output_cfg):
+        logger.critical(
+            f"The georeferenced results of '{source}' would overwrite its flight log "
+            f"'{build_result_path(source, 'georeferenced', output_cfg)}'. Choose another folder with --output-folder, or "
+            "keep this one and set cfg -> output -> georeferenced_postfix (e.g. --set georeferenced_postfix=_geo)."
+        )
+        sys.exit(1)
+    homography_filepath = build_result_path(source, 'geo_transformations', output_cfg)
+    for result_type, key in (('processed', 'tracks_postfix'), ('video_transformations', 'stab_transform_postfix')):
+        if build_result_path(source, result_type, output_cfg) == homography_filepath:
+            logger.critical(
+                f"The homography file '{homography_filepath}' would overwrite a result of the extraction: set different "
+                f"values for cfg -> output -> geo_transform_postfix and {key}."
+            )
+            sys.exit(1)
+
+
 def get_timestamps(source: Path, frame_num: np.ndarray, logger: logging.Logger) -> np.ndarray:
     """
     Get timestamps from the provided file (e.g. extracted from drone flight log).
+
+    The log needs the columns 'frame' and 'timestamp'. A log without rows counts as none. Where it
+    lists a frame more than once, the first entry is used; frames it lacks get an undefined timestamp.
     """
-    # accept either extension case for the flight-log CSV
-    timestamp_filepath = source.with_suffix('.csv')
-    if not timestamp_filepath.exists():
-        upper_filepath = source.with_suffix('.CSV')
-        if upper_filepath.exists():
-            timestamp_filepath = upper_filepath
-    if timestamp_filepath.exists():
-        timestamps = pd.read_csv(timestamp_filepath, index_col='frame')
-        results = []
+    timestamp_filepath = find_flight_log(source)
+    if timestamp_filepath is not None:
+        try:
+            timestamps = pd.read_csv(timestamp_filepath)
+        except pd.errors.EmptyDataError:
+            timestamps = pd.DataFrame(columns=['frame', 'timestamp'])
+        if not {'frame', 'timestamp'}.issubset(timestamps.columns):
+            logger.critical(f"The flight log '{timestamp_filepath}' lacks a 'frame' or 'timestamp' column.")
+            sys.exit(1)
+        if timestamps.empty:
+            logger.warning(f"The flight log '{timestamp_filepath}' has no rows. {NO_TIMESTAMPS_NOTE}")
+            return np.array([])
+        timestamps = timestamps.set_index('frame')
+        if timestamps.index.has_duplicates:
+            logger.warning(f"The flight log '{timestamp_filepath}' lists some frames more than once; using the first entry of each.")
+            timestamps = timestamps[~timestamps.index.duplicated()]
         undefined_timestamp = "0000-00-00 00:00:00.000"
         if timestamps.index[0] != 0:
             logger.warning("The first frame number in the timestamps file is not 0. Adjusting the timestamps.")
             timestamps.index = timestamps.index - timestamps.index[0]
-        for frame in frame_num:
-            if frame in timestamps.index:
-                results.append(timestamps.loc[frame, 'timestamp'])
-            else:
-                results.append(undefined_timestamp)
+        results = timestamps['timestamp'].astype(object).reindex(frame_num).fillna(undefined_timestamp)
         logger.info(f"Loaded timestamps from: '{timestamp_filepath}'.")
-        return np.array(results)
+        return np.array(results.tolist())
     else:
-        logger.warning(f"No timestamp file found for: '{timestamp_filepath}'. Timestamps will be replaced by frame numbers.")
+        logger.warning(f"No flight log found at '{source.with_suffix('.csv')}'. {NO_TIMESTAMPS_NOTE}")
         return np.array([])
 
 
@@ -428,6 +471,23 @@ def get_video_data(video_filepath: Path, ref_frame_num: int, logger: logging.Log
     return ref_frame, frame_dimensions, fps
 
 
+def read_image(filepath: Path, description: str, logger: logging.Logger) -> np.ndarray:
+    """
+    Read an image as BGR, exiting 1 when it cannot be read.
+
+    cv2.imread returns None for a corrupt or unsupported file instead of raising, and raises only for
+    images beyond OpenCV's size limit.
+    """
+    try:
+        image, reason = cv2.imread(str(filepath)), 'the file is not a readable image'
+    except cv2.error as e:
+        image, reason = None, e
+    if image is None:
+        logger.critical(f"Failed to load the {description} '{filepath}': {reason}.")
+        sys.exit(1)
+    return image
+
+
 def get_orthophoto(ortho_folder: Path, location_id: str, logger: logging.Logger) -> np.ndarray:
     """
     Load the orthophoto image from the orthophoto folder.
@@ -436,12 +496,7 @@ def get_orthophoto(ortho_folder: Path, location_id: str, logger: logging.Logger)
     if not ortho_filepath.exists():
         logger.critical(f"Orthophoto file '{ortho_filepath}' not found.")
         sys.exit(1)
-    try:
-        orthophoto = cv2.imread(str(ortho_filepath))
-    except Exception as e:
-        logger.critical(f"Failed to load orthophoto '{ortho_filepath}' due to: {e}")
-        sys.exit(1)
-
+    orthophoto = read_image(ortho_filepath, 'orthophoto', logger)
     logger.info(f"Loaded orthophoto from '{ortho_filepath}' with dimensions: {orthophoto.shape}.")
     return orthophoto
 
@@ -449,21 +504,30 @@ def get_orthophoto(ortho_folder: Path, location_id: str, logger: logging.Logger)
 def get_ortho_parameters(ortho_folder: Path, location_id: str, geo_source: str, cutout_width_px: int | None, logger: logging.Logger) -> tuple:
     """
     Get orthophoto parameters from .tif metadata or .txt files.
+
+    Exits 1 when a file that the source needs is missing or cannot be read, which happens when the
+    source is given explicitly and so is not derived from the files present.
     """
     ortho_filepath = ortho_folder / (location_id + '.png')
     if geo_source == "metadata-tif":
-        with Image.open(ortho_filepath.with_suffix('.tif')) as img_tif:
-            params = read_geotiff_parameters(img_tif) if isinstance(img_tif, TiffImagePlugin.TiffImageFile) else None
+        tif_filepath = ortho_filepath.with_suffix('.tif')
+        try:
+            with Image.open(tif_filepath) as img_tif:
+                params = read_geotiff_parameters(img_tif) if isinstance(img_tif, TiffImagePlugin.TiffImageFile) else None
+        except OSError as e:
+            logger.critical(f"Failed to read the GeoTIFF '{tif_filepath}' due to: {e}")
+            sys.exit(1)
         if params is None:
             logger.error(f"Failed to read georeferencing parameters from .tif metadata for orthophoto: '{ortho_filepath}'.")
             sys.exit(1)
         lng0, lat0, dlng, dlat, skew_x, skew_y = params
     elif geo_source == "text-file":
-        ortho_params = read_ortho_config_file(ortho_filepath.with_suffix('.txt'))
+        ortho_params = read_ortho_parameter_values(ortho_filepath.with_suffix('.txt'), 4, logger)
         lng0, lat0, dlng, dlat = ortho_params[:4]
         skew_x, skew_y = ortho_params[4:6] if len(ortho_params) == 6 else (0.0, 0.0)
     elif geo_source == "center-text-file":
-        center_offset_x, center_offset_y = read_ortho_config_file(ortho_filepath.with_name(f"{ortho_filepath.stem}_center.txt"))[:2]
+        center_filepath = ortho_filepath.with_name(f"{ortho_filepath.stem}_center.txt")
+        center_offset_x, center_offset_y = read_ortho_parameter_values(center_filepath, 2, logger)[:2]
         if not ortho_filepath.exists():
             logger.critical(f"Orthophoto file '{ortho_filepath}' not found.")
             sys.exit(1)
@@ -478,7 +542,7 @@ def get_ortho_parameters(ortho_folder: Path, location_id: str, geo_source: str, 
         else:
             width_half = cutout_width_px // 2
 
-        ortho_params = read_ortho_config_file(ortho_filepath.with_name("ortho_parameters.txt"))
+        ortho_params = read_ortho_parameter_values(ortho_filepath.with_name("ortho_parameters.txt"), 4, logger)
         lngs, lats, dlng, dlat = ortho_params[:4]
         skew_x, skew_y = ortho_params[4:6] if len(ortho_params) == 6 else (0.0, 0.0)
 
@@ -508,7 +572,9 @@ def read_geotiff_parameters(img_tif: TiffImagePlugin.TiffImageFile) -> tuple | N
     pixel sizes (m[5] already negative for a north-up image), m[3]/m[7] the origin, and m[1]/m[4]
     the x-from-y and y-from-x skews; m[2] is the elevation coefficient, which reading as a skew
     dropped the latitude's dependence on ortho_x (see ortho2geo). The scale tag stores the y pixel
-    size as a positive number, hence the sign flip. Returns None when neither form is present.
+    size as a positive number, hence the sign flip. The tiepoint ties raster position (i, j), usually
+    but not always (0, 0), to its coordinates, so the origin is moved back from there to the top-left
+    corner. Returns None when neither form is present.
     """
     tags = img_tif.tag_v2
     if 34264 in tags:
@@ -516,7 +582,9 @@ def read_geotiff_parameters(img_tif: TiffImagePlugin.TiffImageFile) -> tuple | N
         return m[3], m[7], m[0], m[5], m[1], m[4]
     if 33922 in tags and 33550 in tags:
         tiepoint, scale = tags[33922], tags[33550]
-        return tiepoint[3], tiepoint[4], scale[0], -scale[1], 0.0, 0.0
+        lng0 = tiepoint[3] - tiepoint[0] * scale[0]
+        lat0 = tiepoint[4] + tiepoint[1] * scale[1]
+        return lng0, lat0, scale[0], -scale[1], 0.0, 0.0
     return None
 
 
@@ -524,17 +592,19 @@ def get_geo_params_source(geo_source: str | None, ortho_folder: Path, location_i
     """
     Detects the source of georeferencing parameters (either in .tif metadata or .txt files).
     Determines if an orthophoto cutout approach is used based on the presence of *_center.txt and ortho_parameters.txt.
-    Creates a .png file from the .tif file if it does not exist.
+    With a .tif file as the source, detected or given, a missing .png file is created from it.
     """
+    ortho_filepath = ortho_folder / (location_id + '.png')
+    png_file = ortho_filepath.with_suffix('.png')
+    tif_file = ortho_filepath.with_suffix('.tif')
     if geo_source is not None:
         if geo_source not in ['metadata-tif', 'text-file', 'center-text-file']:
             logger.critical(f"Invalid --geo-source argument: '{geo_source}'. Use 'metadata-tif', 'text-file', or 'center-text-file'.")
             sys.exit(1)
+        if geo_source == 'metadata-tif' and tif_file.exists():
+            create_png_from_tif(tif_file, png_file, logger)
         return geo_source
 
-    ortho_filepath = ortho_folder / (location_id + '.png')
-    png_file = ortho_filepath.with_suffix('.png')
-    tif_file = ortho_filepath.with_suffix('.tif')
     txt_file = ortho_filepath.with_suffix('.txt')
     txt_center_file = ortho_filepath.with_name(f"{ortho_filepath.stem}_center.txt")
     txt_params_file = ortho_filepath.with_name("ortho_parameters.txt")
@@ -544,16 +614,7 @@ def get_geo_params_source(geo_source: str | None, ortho_folder: Path, location_i
         sys.exit(1)
 
     if tif_file.exists():
-        if not png_file.exists():
-            logger.warning(f"No '.png' file found for orthophoto '{ortho_filepath}'. Converting the .tif file to '.png'...")
-            try:
-                ortho = cv2.imread(str(tif_file))
-                cv2.imwrite(str(png_file), ortho)
-            except Exception as e:
-                logger.error(f"Failed to convert '.tif' to '.png' due to: {e}")
-                sys.exit(1)
-            else:
-                logger.info(f"Converted '{tif_file}' to '{png_file}'.")
+        create_png_from_tif(tif_file, png_file, logger)
         return "metadata-tif"
 
     if txt_file.exists() and txt_center_file.exists() and txt_params_file.exists():
@@ -566,6 +627,39 @@ def get_geo_params_source(geo_source: str | None, ortho_folder: Path, location_i
 
     logger.error(f"No georeferencing parameters found for orthophoto: '{ortho_filepath}'. Specify the source using the '--geo-source' argument.")
     sys.exit(1)
+
+
+def create_png_from_tif(tif_file: Path, png_file: Path, logger: logging.Logger) -> None:
+    """
+    Convert a .tif orthophoto to the .png file that the registration reads, unless that file exists.
+    """
+    if png_file.exists():
+        return
+    logger.warning(f"No '.png' file found for orthophoto '{png_file}'. Converting the .tif file to '.png'...")
+    ortho = read_image(tif_file, 'orthophoto', logger)
+    try:
+        with atomic_output(png_file, keep_suffix=True, shared=True) as tmp_path:
+            if not cv2.imwrite(str(tmp_path), ortho):
+                raise OSError('the image could not be written')
+    except (OSError, cv2.error) as e:
+        logger.error(f"Failed to convert '{tif_file}' to '{png_file}' due to: {e}")
+        sys.exit(1)
+    logger.info(f"Converted '{tif_file}' to '{png_file}'.")
+
+
+def read_ortho_parameter_values(filepath: Path, required: int, logger: logging.Logger) -> np.ndarray:
+    """
+    Load the numbers of an orthophoto parameter file, exiting when it does not hold the required ones.
+    """
+    try:
+        values = np.atleast_1d(read_ortho_config_file(filepath))
+    except (OSError, ValueError) as e:
+        logger.critical(f"Failed to read the orthophoto parameters from '{filepath}' due to: {e}")
+        sys.exit(1)
+    if values.ndim != 1 or len(values) < required or not np.isfinite(values[:required]).all():
+        logger.critical(f"The orthophoto parameter file '{filepath}' must hold at least {required} numbers.")
+        sys.exit(1)
+    return values
 
 
 def read_ortho_config_file(filepath: Path) -> np.ndarray:
@@ -586,6 +680,9 @@ def read_ortho_config_file(filepath: Path) -> np.ndarray:
 def get_road_section_lane_geometry(ortho_folder: Path, segmentation_folder: Path | None, location_id: str, logger: logging.Logger) -> pd.DataFrame:
     """
     Load road section and lane number geometry from the orthophoto segmentation file.
+
+    The section labels are read as text, exactly as written: a label such as '11' would otherwise
+    become the number 11.0 next to points outside every lane, and one such as 'NA' an empty cell.
     """
     if segmentation_folder is None:
         segmentation_filepath = ortho_folder / 'segmentations' / (location_id + '.csv')
@@ -593,10 +690,30 @@ def get_road_section_lane_geometry(ortho_folder: Path, segmentation_folder: Path
         segmentation_filepath = segmentation_folder / (location_id + '.csv')
     if segmentation_filepath.exists():
         logger.info(f"Loaded road section and lane number geometry from: '{segmentation_filepath}'.")
-        return pd.read_csv(segmentation_filepath).iloc[:,:10]
+        ortho_segmentation = pd.read_csv(segmentation_filepath).iloc[:, :10]
+        labels = pd.read_csv(segmentation_filepath, usecols=[0], dtype=str, keep_default_na=False).iloc[:, 0]
+        ortho_segmentation.isetitem(0, labels.where(labels != '').to_numpy())
+        return ortho_segmentation
     else:
         logger.warning(f"No segmentation file found for: '{segmentation_filepath}'. Road section and lane number will not be assigned.")
         return pd.DataFrame()
+
+
+def check_lane_numbers(ortho_segmentation: pd.DataFrame, location_id: str, logger: logging.Logger) -> None:
+    """
+    Exit when a lane of the segmentation file is not numbered, before any registration runs.
+
+    Lane_Number holds integers, so such a label could only fail once a vehicle is found on that lane,
+    after all other steps. An empty cell is allowed and leaves Lane_Number empty.
+    """
+    if ortho_segmentation.empty:
+        return
+    lanes = ortho_segmentation.iloc[:, 1]
+    invalid = lanes[lanes.notna() & ~np.isfinite(pd.to_numeric(lanes, errors='coerce'))]
+    if not invalid.empty:
+        logger.critical(f"Lane numbers in the segmentation file of location '{location_id}' must be integers; "
+                        f"found {', '.join(repr(str(lane)) for lane in invalid.unique()[:5])}.")
+        sys.exit(1)
 
 
 def create_polygon(row: pd.Series) -> Polygon:
@@ -661,6 +778,8 @@ def build_road_region(ortho_segmentation: pd.DataFrame, config: dict, ortho_para
 def assign_road_section_lane(ortho_x: np.ndarray, ortho_y: np.ndarray, ortho_segmentation: pd.DataFrame) -> tuple:
     """
     Assign road section and lane number to the vehicle trajectory points based on orthophoto segmentation.
+
+    A point inside several polygons takes both labels from the first of them in the file, empty or not.
     """
     if ortho_segmentation.empty:
         return np.full(len(ortho_x), np.nan), np.full(len(ortho_x), np.nan)
@@ -674,7 +793,7 @@ def assign_road_section_lane(ortho_x: np.ndarray, ortho_y: np.ndarray, ortho_seg
     ortho_points_gdf = gpd.GeoDataFrame({'geometry': geometry})
 
     ortho_points_gdf = gpd.sjoin(ortho_points_gdf, ortho_segmentation_gdf[['section', 'lane', 'geometry']], how='left', predicate='within')
-    ortho_points_gdf = ortho_points_gdf.groupby(ortho_points_gdf.index).first()
+    ortho_points_gdf = ortho_points_gdf[~ortho_points_gdf.index.duplicated()]
 
     road_section = ortho_points_gdf['section'].to_numpy()
     lane_number = ortho_points_gdf['lane'].to_numpy()
@@ -693,11 +812,7 @@ def get_master_frame(ortho_folder: Path, master_folder: Path | None, location_id
     if not master_filepath.exists():
         logger.error(f"Master frame file '{master_filepath}' not found. If you do not want to use a master frame, use the '--no-master' option.")
         sys.exit(1)
-    try:
-        master_frame = cv2.imread(str(master_filepath))
-    except Exception as e:
-        logger.error(f"Failed to load master frame: '{master_filepath}' due to: {e}")
-        sys.exit(1)
+    master_frame = read_image(master_filepath, 'master frame', logger)
     logger.info(f"Loaded master frame from: '{master_filepath}' to act as an intermediate frame.")
 
     return master_frame
@@ -717,6 +832,26 @@ def validate_refinement_config(config: dict, logger: logging.Logger) -> None:
     if isinstance(margin, bool) or not isinstance(margin, (int, float)) or not 0 <= margin < np.inf:
         logger.error(f"Invalid cfg -> georef -> refinement -> road_margin_m '{margin}'; it must be a distance in "
                      f"metres, 0 or more.")
+        sys.exit(1)
+
+
+def validate_filtering_config(config: dict, logger: logging.Logger) -> None:
+    """
+    Stop with an error on an invalid cfg -> georef -> filtering -> filter_type or kernel_size.
+
+    Checked before any registration runs, like validate_refinement_config. The savgol filter fits a
+    parabola, so its window needs at least 3 frames; an even kernel_size is raised by one.
+    """
+    filter_type, kernel_size = config['filtering']['filter_type'], config['filtering']['kernel_size']
+    if filter_type not in SPEED_FILTERS:
+        logger.error(f"Invalid cfg -> georef -> filtering -> filter_type '{filter_type}'; choose one of {list(SPEED_FILTERS)}.")
+        sys.exit(1)
+    valid = isinstance(kernel_size, (int, float)) and not isinstance(kernel_size, bool) and 0 < kernel_size < np.inf
+    if filter_type == 'savgol':
+        valid = valid and kernel_size >= 2 and float(kernel_size).is_integer()
+    if not valid:
+        needed = 'a whole number of frames, 2 or more' if filter_type == 'savgol' else 'a number of frames above 0'
+        logger.error(f"Invalid cfg -> georef -> filtering -> kernel_size '{kernel_size}'; filter_type '{filter_type}' needs {needed}.")
         sys.exit(1)
 
 
@@ -779,9 +914,9 @@ def report_track_coverage(x_local: np.ndarray, y_local: np.ndarray, inliers_orth
     Log the share of track points far from the nearest inlier of each registration step.
 
     `inliers_ortho` maps a step name to its inlier positions in orthophoto pixels (None when the
-    step was loaded from a legacy cache without inliers). The distance limit is cfg -> georef ->
-    coverage -> max_distance_m; above warn_far_share a warning is issued, once per step and
-    location in a process. Returns `{step: share}`.
+    step was loaded from an unrefined '<location>.txt' cache, which holds none). The distance limit is
+    cfg -> georef -> coverage -> max_distance_m; above warn_far_share a warning is issued, once per
+    step and location in a process. Returns `{step: share}`.
     """
     max_distance = coverage_cfg.get('max_distance_m', 25.0)
     warn_share = coverage_cfg.get('warn_far_share', 0.1)
@@ -790,8 +925,8 @@ def report_track_coverage(x_local: np.ndarray, y_local: np.ndarray, inliers_orth
     shares = {}
     for step, points in inliers_ortho.items():
         if points is None or len(points) == 0 or len(tracks) == 0:
-            logger.info(f"No inliers are available for the '{step}' registration (a cache written before v1.8.0), "
-                        f"so its coverage of the tracks is not checked.")
+            logger.info(f"No inliers are available for the '{step}' registration (it was loaded from the unrefined cache "
+                        f"'{location_id}.txt', which does not hold them), so its coverage of the tracks is not checked.")
             continue
         inlier_x, inlier_y = ortho2local(points[:, 0], points[:, 1], ortho_params, source_crs, target_crs)
         distance, _ = cKDTree(np.column_stack((inlier_x, inlier_y))).query(tracks)
@@ -919,7 +1054,7 @@ def write_registration_cache(filepath: Path, registration: Registration, hashes:
     }
     try:
         filepath.parent.mkdir(parents=True, exist_ok=True)
-        with atomic_output(filepath) as tmp_filepath, open(tmp_filepath, 'w') as file:
+        with atomic_output(filepath, shared=True) as tmp_filepath, open(tmp_filepath, 'w') as file:
             json.dump(content, file, indent=1)
     except Exception as e:
         logger.error(f"Failed to save 'master -> orthophoto' registration to '{filepath}' due to: {e}")
@@ -981,7 +1116,7 @@ def get_master_to_ortho_homography(master_frame: np.ndarray, ortho_folder: Path,
                                         location_id, config, logger)
     homography_master_to_ortho, stats_txt = registration.model.homography, registration.stats_text(('master', 'ortho'))
     try:
-        with atomic_output(homography_filepath) as tmp_filepath, open(tmp_filepath, 'w') as file:
+        with atomic_output(homography_filepath, shared=True) as tmp_filepath, open(tmp_filepath, 'w') as file:
             np.savetxt(file, homography_master_to_ortho.reshape(1, -1), fmt='%.20g', delimiter=',')
             file.write('\n# Hash of the master frame\n')
             file.write(f'Hash: {current_master_hash}\n')

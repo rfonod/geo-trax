@@ -7,6 +7,8 @@ import os
 
 import pytest
 
+from geotrax.utils import logging_utils
+
 
 @pytest.fixture(autouse=True, scope="session")
 def _disable_update_checks():
@@ -20,3 +22,11 @@ def _disable_update_checks():
     """
     os.environ.setdefault("GEOTRAX_DISABLE_UPDATE_CHECK", "1")
     os.environ.setdefault("STABILO_DISABLE_UPDATE_CHECK", "1")
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _default_log_folder_in_tmp(tmp_path_factory):
+    """Keep the log files of tests that name no log path out of the user's own log folder."""
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setattr(logging_utils, "default_log_dir", lambda: tmp_path_factory.getbasetemp() / "logs")
+        yield
