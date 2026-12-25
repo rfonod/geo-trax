@@ -88,6 +88,7 @@ import argparse
 import fnmatch
 import logging
 import os
+import sys
 import warnings
 from pathlib import Path
 
@@ -100,10 +101,16 @@ from matplotlib.patches import Circle
 
 from geotrax.utils.cli_utils import DEFAULT_CFG
 from geotrax.utils.config_utils import load_config
-from geotrax.utils.file_utils import DEFAULT_OUTPUT, detect_delimiter, determine_location_id, get_output_dir
+from geotrax.utils.file_utils import (
+    DEFAULT_OUTPUT,
+    companion_video,
+    detect_delimiter,
+    determine_location_id,
+    get_output_dir,
+    is_sidecar_file,
+)
 from geotrax.utils.logging_utils import setup_logger
 
-VIDEO_SUFFIX = '.MP4' # Video file format to report in the output file
 SESSION2TIME_WINDOW = {
     'AM1' : ('07:00:00', '07:30:00'),
     'AM2' : ('07:40:00', '08:10:00'),
@@ -135,6 +142,9 @@ def find_cut_video_issues(args: argparse.Namespace, logger: logging.Logger) -> N
     else:
         flight_logs_filepaths = find_all_flight_logs(args.input_folder, args.match_pattern, args.folders_exclude, logger)
         df_flight_logs_stats = extract_flight_logs_stats(flight_logs_filepaths, args.input_folder, args.ref_frame, args.target_crs, args.timestamp_diff_threshold, args.track_check, logger, out_cfg=out_cfg)
+        if df_flight_logs_stats.empty:
+            logger.critical(f"No usable flight logs found in '{args.input_folder}'.")
+            sys.exit(1)
         if args.save:
             save_flight_logs(df_flight_logs_stats, flight_logs_stats_filepath, logger)
 
@@ -154,7 +164,7 @@ def find_all_flight_logs(input_folder: Path, match_pattern: str, folders_exclude
     for item in input_folder.iterdir():
         if item.is_dir() and item.name not in folders_exclude:
             flight_logs.extend(find_all_flight_logs(item, match_pattern, folders_exclude, logger))
-        elif item.is_file() and fnmatch.fnmatch(item.name.lower(), match_pattern.lower()):
+        elif item.is_file() and not is_sidecar_file(item) and fnmatch.fnmatch(item.name.lower(), match_pattern.lower()):
             flight_logs.append(item)
 
     if not flight_logs:
@@ -177,7 +187,7 @@ def extract_flight_logs_stats(flight_logs: list, input_folder: Path, ref_frame: 
         delimiter = detect_delimiter(flight_log)
         df = pd.read_csv(flight_log, delimiter=delimiter)
         location_id = determine_location_id(flight_log)
-        video_path = flight_log.relative_to(input_folder).with_suffix(VIDEO_SUFFIX)
+        video_path = companion_video(flight_log).relative_to(input_folder)
 
         try:
             longitude_ref, latitude_ref, rel_altitude_ref = df.loc[df['frame'] == ref_frame, ['longitude', 'latitude', 'rel_alt']].values[0]
@@ -305,8 +315,7 @@ def extract_flight_logs_stats(flight_logs: list, input_folder: Path, ref_frame: 
                                      'rel_altitude_max_deviation', 'frame_max_abs_diff', 'timestamp_max_abs_diff', 'timestamp_anomaly_location', 'timestamp_anomaly_frame',
                                      'iso_max_deviation', 'shutter_max_deviation', 'fnum_max_deviation', 'ct_max_deviation', 'focal_len_max_deviation',
                                      'longitude_ref', 'latitude_ref', 'rel_altitude_ref', 'x_local_ref', 'y_local_ref'])
-    df.sort_values(by=['location_id', 'video_path'], inplace=True)
-    df.reset_index(drop=True, inplace=True)
+    df = df.sort_values(by=['location_id', 'video_path']).reset_index(drop=True)
 
     return df
 
@@ -345,6 +354,10 @@ def parse_shutter(value) -> float:
 def find_anomalies(df: pd.DataFrame, args: argparse.Namespace, logger: logging.Logger) -> pd.DataFrame:
     """
     Find location anomalies in the flight logs.
+
+    A deviation counts in either direction. A clip is listed once for every threshold it exceeds; its
+    timestamp anomaly location and frame, where fix_timestamp_anomalies.py cuts, are given only when
+    its timestamps are among them.
     """
     anomaly_conditions = {
         'radius': ('radius_max_deviation', args.radius_diff_threshold),
@@ -360,7 +373,7 @@ def find_anomalies(df: pd.DataFrame, args: argparse.Namespace, logger: logging.L
 
     anomalies = []
     for name, (column, threshold) in anomaly_conditions.items():
-        condition_anomalies = df.loc[df[column] >= threshold]
+        condition_anomalies = df.loc[df[column].abs() >= threshold]
         anomalies.append(condition_anomalies)
         logger.notice(f"Found {len(condition_anomalies)} {name} anomalies - {column} >= {threshold}.")
         if not condition_anomalies.empty:
@@ -369,7 +382,10 @@ def find_anomalies(df: pd.DataFrame, args: argparse.Namespace, logger: logging.L
             else:
                 logger.info("\n%s", condition_anomalies[['location_id', 'video_path', column]].to_string(index=False))
 
-    return pd.concat(anomalies, ignore_index=True)
+    df_anomalies = pd.concat(anomalies, ignore_index=True)
+    location = ['timestamp_anomaly_location', 'timestamp_anomaly_frame']
+    df_anomalies[location] = df_anomalies[location].where(df_anomalies['timestamp_max_abs_diff'] >= args.timestamp_diff_threshold)
+    return df_anomalies
 
 
 def geo2local(latitude: np.ndarray, longitude: np.ndarray, source_crs: str = 'epsg:4326', target_crs: str = 'epsg:5186') -> tuple:
@@ -411,7 +427,7 @@ def visualize_flight_logs_data(df_all: pd.DataFrame, output_folder: Path, visual
     n_cols = 5 if n_location_ids > 5 else n_location_ids
 
     # Plot the positional and altitude deviations
-    fig, axs = plt.subplots(n_rows, n_cols, figsize=(5 * n_cols, 5 * n_rows))
+    fig, axs = plt.subplots(n_rows, n_cols, figsize=(5 * n_cols, 5 * n_rows), squeeze=False)
     axs = axs.flatten()
 
     rel_altitude_max_deviation_all = df_all['rel_altitude_max_deviation']
@@ -456,7 +472,7 @@ def visualize_flight_logs_data(df_all: pd.DataFrame, output_folder: Path, visual
     plt.close()
 
     # Plot selected camera settings deviations
-    fig, axs = plt.subplots(n_rows, n_cols, figsize=(5 * n_cols, 5 * n_rows))
+    fig, axs = plt.subplots(n_rows, n_cols, figsize=(5 * n_cols, 5 * n_rows), squeeze=False)
     axs = axs.flatten()
 
     shutter_max_deviation_all = df_all['shutter_max_deviation']

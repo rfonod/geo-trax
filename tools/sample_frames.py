@@ -172,6 +172,7 @@ import pysrt
 from tqdm import tqdm
 
 from geotrax.utils.constants import VIDEO_FORMATS
+from geotrax.utils.file_utils import is_sidecar_file
 from geotrax.utils.logging_utils import setup_logger
 
 _OUTPUT_FORMATS = {'png', 'jpg', 'jpeg'}
@@ -181,7 +182,7 @@ def find_videos(data_dir: Path, name_filter: str, logger: logging.Logger) -> lis
     """Recursively find all video files under data_dir matching name_filter."""
     videos = sorted(
         p for p in data_dir.rglob('*')
-        if p.suffix.lower() in VIDEO_FORMATS and name_filter.lower() in p.stem.lower()
+        if p.suffix.lower() in VIDEO_FORMATS and name_filter.lower() in p.stem.lower() and not is_sidecar_file(p)
     )
     label = f"'*{name_filter}*' " if name_filter else ''
     logger.info(f"Found {len(videos)} {label}video file(s) under '{data_dir}'.")
@@ -223,7 +224,8 @@ def extract_frame(video_path: Path, frame_idx: int) -> np.ndarray | None:
 def save_frame(frame: np.ndarray, output_path: Path, logger: logging.Logger) -> bool:
     """Write a frame to disk; returns True on success."""
     try:
-        cv2.imwrite(str(output_path), frame)
+        if not cv2.imwrite(str(output_path), frame):
+            raise OSError('the image could not be written')
         return True
     except Exception as e:
         logger.error(f"Failed to save '{output_path}': {e}")

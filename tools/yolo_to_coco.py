@@ -250,7 +250,7 @@ def parse_cli_args() -> argparse.Namespace:
     parser.add_argument("input_labels", type=Path,
                         help="Directory containing YOLO format annotation files (.txt)")
     parser.add_argument("--input-images", "-ii", type=Path, default='../images',
-                        help="Relative path to images with respect to the input labels directory (default: '../images')")
+                        help="Relative path to images with respect to the output labels directory (default: '../images')")
     parser.add_argument("--output-labels", "-ol", type=Path,
                         help="Path to save COCO annotations (default: same as input_labels)")
 

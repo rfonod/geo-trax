@@ -73,20 +73,21 @@ Output:
 - Debug verification output (if --debug is enabled)
 
 Notes:
-- By default, cut start frame is adjusted to the nearest keyframe to avoid re-encoding (fast);
+- By default, the cut start is moved to the first keyframe at or after it to avoid re-encoding (fast);
   the end frame is kept as given, since stream copy can stop at any frame
 - The cut end is exclusive in both the video (ffmpeg -to) and the CSV, so the cut log has exactly
   one row per frame of the cut video
-- Use --exact-cut to cut at exact frames with re-encoding (slower but precise)
+- Use --exact-cut to cut at exact frames with re-encoding (slower but precise); it is also needed
+  for a cut without a keyframe between its start and its end
 - Flight log is optional; if not found or missing 'frame' column, only video will be cut
 - Frame numbers in the CSV are adjusted relative to the new cut start
 - Rotation is applied at metadata level without re-encoding
 - Debug mode verifies cut accuracy by comparing frame differences
+- Exits with status 1 if the video, its rotation or the flight log could not be cut
 """
 
 import argparse
 import logging
-import os
 import shlex
 import subprocess
 import sys
@@ -96,7 +97,7 @@ import cv2
 import numpy as np
 import pandas as pd
 
-from geotrax.utils.file_utils import get_keyframe_times
+from geotrax.utils.file_utils import get_keyframe_times, set_video_rotation
 from geotrax.utils.logging_utils import setup_logger
 
 
@@ -105,11 +106,14 @@ def process_cutting(filepaths: dict[str, Path], logger: logging.Logger, cuts: tu
         cuts = get_cuts(filepaths, logger)
     perform_sanity_checks(cuts, filepaths)
     cuts_adjusted = get_adjusted_cuts(cuts, filepaths, logger, debug, exact_cut)
-    cut_and_save_video(filepaths, cuts_adjusted, logger, debug, exact_cut, bitrate)
-    cut_and_save_csv(filepaths, cuts_adjusted, logger, debug)
+    video_saved = cut_and_save_video(filepaths, cuts_adjusted, logger, debug, exact_cut, bitrate)
+    csv_saved = cut_and_save_csv(filepaths, cuts_adjusted, logger, debug)
+    if not (video_saved and csv_saved):
+        sys.exit(1)
 
 
-def cut_and_save_video(filepaths: dict[str, Path], cuts: tuple[int, int, int], logger: logging.Logger, debug: bool = False, exact_cut: bool = False, bitrate: str = None) -> None:
+def cut_and_save_video(filepaths: dict[str, Path], cuts: tuple[int, int, int], logger: logging.Logger, debug: bool = False, exact_cut: bool = False, bitrate: str = None) -> bool:
+    """Cut the video with ffmpeg; return False when the cut or its rotation failed."""
     cut_start, cut_end, rotation = cuts
     input_video = str(filepaths["input_video"])
     output_video = str(filepaths["output_video"])
@@ -142,29 +146,25 @@ def cut_and_save_video(filepaths: dict[str, Path], cuts: tuple[int, int, int], l
         logger.notice(f"Cut video saved to '{output_video}'")
     else:
         logger.error(f"ffmpeg exited with code {result.returncode} for '{input_video}'")
+        return False
     if debug:
         verify_cut(filepaths, cut_start, cut_end, logger, debug)
 
     # if needed, perform counter-clockwise rotation (metadata level rotation, no re-encoding needed)
     if int(rotation) != 0 and not debug:
-        output_path = Path(output_video)
-        temp_filepath = str(output_path.with_name(output_path.stem + "_temp" + output_path.suffix))
-        os.rename(output_video, temp_filepath)
-        subprocess.run([
-            'ffmpeg', '-v', 'quiet', '-i', temp_filepath, '-c', 'copy', '-map_metadata', '0',
-            '-metadata:s:v', f'rotate={rotation}', output_video,
-        ])
-        os.remove(temp_filepath)
+        return set_video_rotation(filepaths["output_video"], int(rotation), logger)
+    return True
 
 
-def cut_and_save_csv(filepaths: dict[str, Path], cuts: tuple[int, int, int], logger: logging.Logger, debug: bool = False) -> None:
+def cut_and_save_csv(filepaths: dict[str, Path], cuts: tuple[int, int, int], logger: logging.Logger, debug: bool = False) -> bool:
+    """Cut the flight log to the same frames; return False on an error, but not for a missing log."""
     input_csv = filepaths["input_csv"]
     output_csv = filepaths["output_csv"]
 
     # Check if CSV file exists
     if not input_csv.exists():
         logger.warning(f"No flight log found at '{input_csv}', skipping CSV cutting.")
-        return
+        return True
 
     cut_start = cuts[0]
     cut_end = cuts[1]
@@ -178,13 +178,15 @@ def cut_and_save_csv(filepaths: dict[str, Path], cuts: tuple[int, int, int], log
         # Check if 'frame' column exists
         if 'frame' not in df.columns:
             logger.warning(f"'frame' column not found in '{input_csv}', skipping CSV cutting.")
-            return
+            return True
         df = df[(df['frame'] >= cut_start) & (df['frame'] < cut_end)]
         df['frame'] = df['frame'] - cut_start
         df.to_csv(output_csv, index=False)
         logger.notice(f"Saved the cut flight log to '{output_csv}'")
     except Exception as e:
         logger.error(f"Problem with cutting the flight log '{input_csv}': {e}")
+        return False
+    return True
 
 
 def verify_cut(
@@ -260,6 +262,12 @@ def verify_cut(
 def get_adjusted_cuts(
     cuts: tuple[int, int, int], filepaths: dict[str, Path], logger: logging.Logger, debug: bool = False, exact_cut: bool = False
 ) -> tuple[int, int, int]:
+    """Move the cut's start to the first keyframe at or after it, unless the cut is exact.
+
+    The comparison is made in whole frames: ffprobe gives the keyframe times to a microsecond, so in
+    seconds a start right at a keyframe could lie after it, and the cut would lose the frames up to
+    the next one.
+    """
     cut_start = cuts[0]
     cut_end = cuts[1]
 
@@ -277,10 +285,15 @@ def get_adjusted_cuts(
 
     # Find the closest key-frame (from right) for the provided cut_start
     if cut_start == 0:
-        key_frames_diffs_start = key_frames_arr
+        key_frames_diffs_start = np.round(key_frames_arr * fps)
         i_key_frame_closest_start = 0
     else:
-        key_frames_diffs_start = key_frames_arr - cut_start / fps
+        key_frames_diffs_start = np.round(key_frames_arr * fps) - cut_start
+        if not (key_frames_diffs_start >= 0).any():
+            logger.critical(
+                f"There is no keyframe at or after the cut start ({cut_start}). Choose an earlier cut start or use --exact-cut."
+            )
+            sys.exit(1)
         i_key_frame_closest_start = np.where(key_frames_diffs_start >= 0, key_frames_diffs_start, np.inf).argmin()
 
     closest_key_frame_start = float(key_frames[i_key_frame_closest_start])
@@ -301,7 +314,7 @@ def get_adjusted_cuts(
 
     if debug:
         logger.info("Key frames (in sec): %s", key_frames)
-        logger.info("Key frame diffs wrt cut_start: %s", key_frames_diffs_start)
+        logger.info("Key frame diffs wrt cut_start (in frames): %s", key_frames_diffs_start)
         logger.info("Closest (from right) key frame for start (in sec): %s", closest_key_frame_start)
         logger.info(f"Original cut start ({cut_start}) adjusted to {cut_start_adjusted}")
 
@@ -324,8 +337,12 @@ def get_cuts(filepaths: dict[str, Path], logger: logging.Logger) -> tuple[int, i
         sys.exit(1)
     else:
         cuts = cuts[0]
-        cut_start = int(cuts[0].strip())
-        cut_end = int(cuts[1].strip())
+        try:
+            cut_start = int(cuts[0].strip())
+            cut_end = int(cuts[1].strip())
+        except (IndexError, ValueError):
+            logger.critical(f"The line '{','.join(cuts)}' in '{filepaths['cuts_txt']}' is not of the form 'start, end[, rotation]'.")
+            sys.exit(1)
         try:
             cut_video_rotate = int(cuts[2].strip())
         except (IndexError, ValueError):

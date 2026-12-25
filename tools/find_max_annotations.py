@@ -68,10 +68,9 @@ def show_top_annotations(args: argparse.Namespace, logger: logging.Logger) -> No
 
 
 def load_annotations(annotation_path):
-    """Load annotations from the given path."""
+    """Load annotations from the given path, one per non-empty line."""
     with open(annotation_path) as f:
-        lines = f.readlines()
-    return lines
+        return [line for line in f if line.strip()]
 
 
 def count_annotations(annotations, veh_type):

@@ -64,7 +64,8 @@ import seaborn as sns
 from matplotlib.ticker import FuncFormatter
 from scipy import stats
 
-from geotrax.utils.file_utils import detect_delimiter
+from geotrax.utils.constants import VIDEO_FORMATS
+from geotrax.utils.file_utils import detect_delimiter, is_sidecar_file
 from geotrax.utils.logging_utils import setup_logger
 
 # Trackers geo-trax ships with, in display order. Used as the default comparison set.
@@ -123,7 +124,7 @@ def compare_tracks(args: argparse.Namespace, logger: logging.Logger) -> None:
     lengths = {tracker: [] for tracker in trackers}
     missing = {tracker: [] for tracker in trackers}
 
-    video_files = sorted(args.input.glob("*.MP4"))
+    video_files = sorted(p for p in args.input.iterdir() if p.suffix.lower() in VIDEO_FORMATS and not is_sidecar_file(p))
     for video_file in video_files:
         if video_file.stem[0] == "P":
             continue

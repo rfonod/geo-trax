@@ -37,7 +37,7 @@ Input:
 - CSV file with anomaly data containing columns:
   * location_id, video_path, timestamp_max_abs_diff
   * timestamp_anomaly_location, timestamp_anomaly_frame
-- PROCESSED folder with video files (.MP4) and flight logs (.CSV)
+- PROCESSED folder with video files and flight logs (.CSV or .csv)
 - Expected file structure: videos and CSV files with matching names
 
 Output:
@@ -59,6 +59,10 @@ Notes:
 - Prevents conflicts with existing higher sequence numbers
 - Uses tools/recut_video_and_log.py and 'geotrax batch' for processing
 - Debug mode shows operations without modifying files
+- Rows whose largest timestamp step is 0.1 s or less are ignored: the file also lists clips with
+  other anomalies only, and their timestamps need no repair
+- A clip that has *_original files already is skipped, so the backup of an earlier fix is never
+  overwritten; exits with status 1 if any clip could not be fixed
 - Keeps the originals as *_original; if a recut fails, its partial outputs are deleted and the
   originals are renamed back, so the clip can be fixed on a re-run
 """
@@ -73,6 +77,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from geotrax.utils.flight_log import DEFAULT_JUMP_MS
 from geotrax.utils.logging_utils import setup_logger
 
 MIN_VIDEO_DURATION = 15  # do not cut videos shorter than 15 seconds
@@ -87,6 +92,11 @@ def fix_timestamp_anomalies(args: argparse.Namespace, logger: logging.Logger) ->
 
     # keep only the rows with valid timestamp anomalies
     df_anomalies = df_anomalies.dropna(subset=['timestamp_anomaly_frame'])
+    df_anomalies = df_anomalies.drop_duplicates('video_path')
+    steady = df_anomalies['timestamp_max_abs_diff'] <= DEFAULT_JUMP_MS / 1000
+    if steady.any():
+        logger.info(f"Ignoring {steady.sum()} clip(s) without a timestamp step above {DEFAULT_JUMP_MS / 1000} s.")
+    df_anomalies = df_anomalies[~steady]
     logger.notice(f"Found {len(df_anomalies)} anomalies in total.")
     if len(df_anomalies) == 0:
         return
@@ -94,22 +104,33 @@ def fix_timestamp_anomalies(args: argparse.Namespace, logger: logging.Logger) ->
 
     # iterate over the anomalies and fix them
     processed_folder = args.input.parent if args.processed_folder is None else args.processed_folder
+    failed = []
     for _, row in df_anomalies.iterrows():
         video_path = Path(row['video_path'])
         video_filepath = processed_folder / video_path
-        csv_filepath = video_filepath.with_suffix('.CSV')
+        csv_filepath = existing_log(video_filepath) or video_filepath.with_suffix('.CSV')
         location_id = row['location_id']
-        location_sequence = int(video_path.stem.replace(location_id, '').replace('.MP4', ''))
+        try:
+            location_sequence = int(video_path.stem.replace(location_id, ''))
+        except ValueError:
+            logger.warning(f"Skipping: {video_filepath} (not named <location ID><sequence number>)")
+            continue
         timestamp_anomaly_frame = int(row['timestamp_anomaly_frame'])
 
         if not video_filepath.exists() or not csv_filepath.exists():
             logger.warning(f"Skipping: {video_filepath} (not found)")
             continue
 
-        video_filepath_next = video_filepath.with_name(f"{location_id}{location_sequence+1}.CSV")
-        if video_filepath_next.exists():
+        if existing_log(video_filepath.with_name(f"{location_id}{location_sequence+1}{video_filepath.suffix}")):
             logger.warning(f"Skipping: {video_filepath} (higher sequence number exists). "
                            "Rename the subsequent files manually and run the script again.")
+            continue
+
+        video_filepath_original = video_filepath.with_name(video_filepath.stem + "_original" + video_filepath.suffix)
+        csv_filepath_original = csv_filepath.with_name(csv_filepath.stem + "_original" + csv_filepath.suffix)
+        if video_filepath_original.exists() or csv_filepath_original.exists():
+            logger.warning(f"Skipping: {video_filepath} (the originals of an earlier fix, '{video_filepath_original.name}' "
+                           f"or '{csv_filepath_original.name}', exist and would be overwritten)")
             continue
 
         logger.notice(f"Fixing: {video_filepath}")
@@ -147,8 +168,6 @@ def fix_timestamp_anomalies(args: argparse.Namespace, logger: logging.Logger) ->
                     f.write(f"{cut_start}, {cut_end}")
 
         # rename the original files
-        video_filepath_original = video_filepath.with_name(video_filepath.stem + "_original" + video_filepath.suffix)
-        csv_filepath_original = csv_filepath.with_name(csv_filepath.stem + "_original" + csv_filepath.suffix)
         logger.info(f"Renaming: {video_filepath} to {video_filepath_original}")
         if not args.debug:
             os.rename(video_filepath, video_filepath_original)
@@ -159,7 +178,8 @@ def fix_timestamp_anomalies(args: argparse.Namespace, logger: logging.Logger) ->
         # recut the videos, restoring the originals if any recut fails, then process the cut files
         outputs = [cut[0].with_name(cut[0].stem.split('_')[-2] + video_filepath.suffix) for cut in cuts]
         if not args.debug and not recut_all(cuts, outputs, video_filepath_original, logger):
-            restore_originals(outputs, (video_filepath_original, video_filepath), (csv_filepath_original, csv_filepath), logger)
+            restore_originals(outputs, (video_filepath_original, video_filepath), (csv_filepath_original, csv_filepath), logger=logger)
+            failed.append(video_filepath)
             continue
 
         for output_filepath in outputs:
@@ -170,6 +190,18 @@ def fix_timestamp_anomalies(args: argparse.Namespace, logger: logging.Logger) ->
                     subprocess.run(cmd, check=True)
                 except subprocess.CalledProcessError as e:
                     logger.error(f"Batch processing failed for '{output_filepath}': {e}")
+                    failed.append(output_filepath)
+
+    if failed:
+        listed = '\n  '.join(str(path) for path in failed)
+        logger.error(f"{len(failed)} clip(s) could not be fixed or processed:\n  {listed}")
+        sys.exit(1)
+
+
+def existing_log(video_filepath: Path) -> Path | None:
+    """Return the flight log next to a video, '<stem>.CSV' or '<stem>.csv', or None when it has none."""
+    candidates = (video_filepath.with_suffix(suffix) for suffix in ('.CSV', '.csv'))
+    return next((path for path in candidates if path.exists()), None)
 
 
 def recut_all(cuts: list, outputs: list, video_filepath_original: Path, logger: logging.Logger) -> bool:

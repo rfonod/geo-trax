@@ -64,15 +64,19 @@ from geotrax.utils.logging_utils import setup_logger
 def process_ortho(orthophoto_filepath, ortho_cutout_folder, location_dict_filepath, crop_size, scale_factor, logger: logging.Logger):
     """
     Subset the orthophoto for each location in location_path and save the down-scaled one.
+
+    The GeoTIFF's tiepoint gives the coordinates of raster position (i, j), usually but not always
+    (0, 0); the saved origin is that of the orthophoto's top-left corner.
     """
-    with open(location_dict_filepath) as f:
+    with open(location_dict_filepath, encoding='utf-8') as f:
         location_dict = json.load(f)
 
     with TiffFile(orthophoto_filepath) as tif:
         tif_tags = {tag.name: tag.value for tag in tif.pages[0].tags.values()}
 
-    lng_0, lat_0 = tif_tags['ModelTiepointTag'][3:5][0], tif_tags['ModelTiepointTag'][3:5][1]
-    lng_scale, lat_scale = tif_tags['ModelPixelScaleTag'][0], tif_tags['ModelPixelScaleTag'][1]
+    lng_scale, lat_scale = tif_tags['ModelPixelScaleTag'][:2]
+    tiepoint_i, tiepoint_j, _, tiepoint_lng, tiepoint_lat = tif_tags['ModelTiepointTag'][:5]
+    lng_0, lat_0 = tiepoint_lng - tiepoint_i * lng_scale, tiepoint_lat + tiepoint_j * lat_scale
 
     ortho_cutout_folder.mkdir(parents=True, exist_ok=True)
     np.savetxt(ortho_cutout_folder / 'ortho_parameters.txt', np.array([lng_0, lat_0, lng_scale, -lat_scale]))
@@ -97,6 +101,9 @@ def process_ortho(orthophoto_filepath, ortho_cutout_folder, location_dict_filepa
 def get_tiled_crop(page, i0, j0, h, w):
     """
     Subset the tiled geotiff file with initial location (i0, j0) and dimension (h, w).
+
+    Tiles at the right and bottom border may be decoded to the image border only, and a sparse file
+    stores no data for empty tiles, which stay black.
     """
     if not page.is_tiled:
         raise ValueError("Input page must be tiled")
@@ -110,7 +117,7 @@ def get_tiled_crop(page, i0, j0, h, w):
         raise ValueError("h and w must be strictly positive.")
 
     i1, j1 = i0 + h, j0 + w
-    if i0 < 0 or j0 < 0 or i1 >= im_height or j1 >= im_width:
+    if i0 < 0 or j0 < 0 or i1 > im_height or j1 > im_width:
         raise ValueError(f"Requested crop area [({i0}, {i1}), ({j0}, {j1})] is out of image bounds ({im_height}, {im_width})")
 
     tile_width, tile_height = page.tilewidth, page.tilelength
@@ -120,7 +127,7 @@ def get_tiled_crop(page, i0, j0, h, w):
 
     tile_per_line = int(np.ceil(im_width / tile_width))
 
-    out = np.empty((im_pyramid,
+    out = np.zeros((im_pyramid,
                     (tile_i1 - tile_i0) * tile_height,
                     (tile_j1 - tile_j0) * tile_width,
                     im_dim), dtype=page.dtype)
@@ -133,6 +140,8 @@ def get_tiled_crop(page, i0, j0, h, w):
 
             offset = page.dataoffsets[index]
             bytecount = page.databytecounts[index]
+            if bytecount == 0:
+                continue
 
             fh.seek(offset)
             data = fh.read(bytecount)
@@ -140,7 +149,7 @@ def get_tiled_crop(page, i0, j0, h, w):
 
             im_i = (i - tile_i0) * tile_height
             im_j = (j - tile_j0) * tile_width
-            out[:, im_i: im_i + tile_height, im_j: im_j + tile_width, :] = tile
+            out[:, im_i: im_i + tile.shape[1], im_j: im_j + tile.shape[2], :] = tile
 
     im_i0 = i0 - tile_i0 * tile_height
     im_j0 = j0 - tile_j0 * tile_width
@@ -151,9 +160,9 @@ def get_tiled_crop(page, i0, j0, h, w):
 def parse_cli_args() -> argparse.Namespace:
     """Parse command-line arguments."""
     parser = argparse.ArgumentParser(description="Subset large orthophotos around specified geographic locations.")
-    parser.add_argument('--orthophoto-filepath', type=Path, help='Filepath to the orthophoto file to be subsetted.')
-    parser.add_argument('--ortho-cutout-folder', type=Path, help='Path to the folder to save the cut orthophotos and meta files.')
-    parser.add_argument('--location-dict-filepath', type=Path, help='Filepath to the location dictionary that maps location name to its geographic coordinates.')
+    parser.add_argument('--orthophoto-filepath', type=Path, required=True, help='Filepath to the orthophoto file to be subsetted.')
+    parser.add_argument('--ortho-cutout-folder', type=Path, required=True, help='Path to the folder to save the cut orthophotos and meta files.')
+    parser.add_argument('--location-dict-filepath', type=Path, required=True, help='Filepath to the location dictionary that maps location name to its geographic coordinates.')
     parser.add_argument('--crop-size', type=int, default=15000, help='Square crop size of the orthophoto (in pixels)')
     parser.add_argument('--scale-factor', default=8/15, type=float, help='Factor by which to downscale the cropped orthophoto before saving.')
     parser.add_argument('--log-path', '-lp', type=Path, default=None, help='Where to write logs: a directory or a full file path; defaults to a platform-specific log directory.')

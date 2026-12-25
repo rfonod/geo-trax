@@ -252,7 +252,7 @@ def load_labelme_annotations(label_path: Path, logger: logging.Logger):
     converted.
     """
     try:
-        with open(label_path) as file:
+        with open(label_path, encoding="utf-8") as file:
             annotations = json.load(file)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as e:
         logger.warning(f"Skipping '{label_path}': cannot be read as JSON ({e}).")
@@ -276,7 +276,7 @@ def write_json_atomically(path: Path, data: dict) -> None:
     """
     tmp_path = path.with_name(path.name + ".tmp")
     try:
-        with open(tmp_path, "w") as file:
+        with open(tmp_path, "w", encoding="utf-8") as file:
             json.dump(data, file, indent=2)
         os.replace(tmp_path, path)
     finally:

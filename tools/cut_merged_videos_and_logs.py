@@ -48,8 +48,9 @@ Options:
   -jm, --jump-ms <float>     : Report a step of the drone clock between two consecutive logged
                                frames below 0 or above this many milliseconds as a clock jump
                                (default: 100).
-  --cleanup                  : Delete all merged source files (video + SRT flight log) after all
-                               cuts are complete; prompts for confirmation before deleting (default: off).
+  --cleanup                  : Delete the merged source files (video + SRT flight log) of every
+                               session whose cuts all succeeded; prompts for confirmation before
+                               deleting (default: off).
   -dr, --dry-run             : Simulate the full pipeline without writing any files or running
                                ffmpeg; logs all actions that would be taken (default: off).
   -d, --debug                : Verbose ffmpeg output and OpenCV frame-level verification (default: off).
@@ -79,11 +80,13 @@ Input:
                     cut_start_frame, cut_end_frame[, rotation]
                   where:
                     cut_start_frame : 1-indexed frame where the cut starts.
-                    cut_end_frame   : 1-indexed frame where the cut ends (inclusive);
-                                     use -1 to cut to the end of the merged video.
+                    cut_end_frame   : 1-indexed frame before which the cut ends, so
+                                     '1, 100' gives frames 1 to 99; use -1 for the last
+                                     frame of the merged video, which is left out as well.
                     rotation        : Optional CCW rotation in degrees (0, ±90, ±180, ±270).
                   Note: cut_start_frame may be adjusted forward to the nearest
-                  I-frame to avoid re-encoding.
+                  I-frame to avoid re-encoding. A cut without an I-frame between its
+                  start and its end is reported and left out.
     <stem>.srt : DJI SRT flight log (optional). If absent, the video is still
                  cut but no CSV flight log is generated for that session.
                  Three bracket layouts are supported and may be mixed on one line:
@@ -127,6 +130,9 @@ Notes:
   detected (by comparing the log with the merged video's frame count) and reported, since
   the frames of a flight's k-th clip then carry the entry of the frame k later. Merge such
   sessions again with merge_videos_and_logs.py --overwrite.
+- The command exits with status 1 if any session could not be cut completely.
+- Times that the drone writes with commas (2023-01-21 15:05:41,512,074) are saved with a decimal
+  point (2023-01-21 15:05:41.512074), the form that geotrax reads.
 - Placeholder and COPIED entries keep the position of the entry they were counted from, so
   they are left out of the GPS centroid that picks a cut's location label, like 'dummy'
   entries. The CSV's color_md column shows which frames they are.
@@ -187,7 +193,7 @@ from tqdm import tqdm
 
 from geotrax.utils import flight_log as fl
 from geotrax.utils.constants import VIDEO_FORMATS
-from geotrax.utils.file_utils import get_keyframe_times
+from geotrax.utils.file_utils import get_keyframe_times, is_sidecar_file, set_video_rotation
 from geotrax.utils.logging_utils import setup_logger
 
 # Canonical CSV field name → known DJI SRT key aliases (case-insensitive).
@@ -218,7 +224,7 @@ _FIELD_ALIASES: dict[str, list[str]] = {
 def find_merged_videos(data_dir: Path, name_filter: str, logger: logging.Logger) -> list[Path]:
     videos = sorted(
         p for p in data_dir.rglob('*')
-        if p.suffix.lower() in VIDEO_FORMATS and name_filter.lower() in p.stem.lower()
+        if p.suffix.lower() in VIDEO_FORMATS and name_filter.lower() in p.stem.lower() and not is_sidecar_file(p)
     )
     logger.info(f"Found {len(videos)} merged video file(s) under '{data_dir}'.")
     return videos
@@ -245,7 +251,7 @@ def find_session_files(video_path: Path, logger: logging.Logger) -> dict[str, Pa
 
 def load_location_map(path: Path, logger: logging.Logger) -> dict[str, tuple[float, float]]:
     try:
-        with open(path) as f:
+        with open(path, encoding='utf-8') as f:
             raw = json.load(f)
         location_map = {k: (float(v[0]), float(v[1])) for k, v in raw.items()}
         logger.info(f"Loaded {len(location_map)} location(s) from '{path}'.")
@@ -333,27 +339,31 @@ def process_session(
     dry_run: bool,
     logger: logging.Logger,
     jump_ms: float = fl.DEFAULT_JUMP_MS,
-) -> None:
+) -> bool:
+    """Make every cut of one merged video; return whether all of them succeeded."""
     intersections: dict[str, int] = {}
 
     all_cuts = get_cuts(filepaths['cuts_txt'], logger)
     if not all_cuts:
-        return
+        return False
 
     try:
         perform_sanity_checks(all_cuts, filepaths, logger)
     except AssertionError as e:
         logger.error(str(e))
-        return
+        return False
 
     all_cuts_adjusted = get_and_save_adjusted_cuts(all_cuts, filepaths, logger, debug, dry_run)
     entries, jumps = read_merged_log(filepaths, jump_ms, logger)
 
+    complete = len(all_cuts_adjusted) == len(all_cuts)
     for cut_num in all_cuts_adjusted:
-        cut_video_path = cut_and_save_srt(
+        cut_video_path, log_saved = cut_and_save_srt(
             filepaths, all_cuts_adjusted[cut_num], location_map, intersections, dry_run, logger, entries, jumps
         )
-        cut_and_save_video(filepaths, all_cuts_adjusted[cut_num], cut_video_path, debug, dry_run, logger)
+        video_saved = cut_and_save_video(filepaths, all_cuts_adjusted[cut_num], cut_video_path, debug, dry_run, logger)
+        complete = complete and log_saved and video_saved
+    return complete
 
 
 def cut_and_save_srt(
@@ -365,13 +375,14 @@ def cut_and_save_srt(
     logger: logging.Logger,
     entries: list[fl.SrtEntry] | None = None,
     jumps: list[fl.ClockJump] | None = None,
-) -> Path:
+) -> tuple[Path, bool]:
+    """Save the flight log of one cut; return the path for its video and whether the log was saved."""
     cut_start, cut_end, _ = cut
     session_dir = filepaths['merged_video'].parent
 
     if entries is None:
         label = determine_intersection(0.0, 0.0, location_map, logger)
-        return get_cut_filepath(session_dir, label, intersections, '.mp4')
+        return get_cut_filepath(session_dir, label, intersections, '.mp4'), filepaths['merged_srt'] is None
 
     cut_flight_log: dict[str, list] = {
         'frame': [], 'timestamp': [], 'iso': [], 'shutter': [], 'fnum': [],
@@ -414,8 +425,9 @@ def cut_and_save_srt(
             logger.info(f"Cut flight log saved to '{csv_path}'.")
         except Exception as e:
             logger.error(f"Problem saving '{csv_path}': {e}")
+            return video_path, False
 
-    return video_path
+    return video_path, True
 
 
 def cut_and_save_video(
@@ -425,7 +437,8 @@ def cut_and_save_video(
     debug: bool,
     dry_run: bool,
     logger: logging.Logger,
-) -> None:
+) -> bool:
+    """Cut one clip out of the merged video; return False when the cut or its rotation failed."""
     cut_start_adjusted, cut_end, rotation = cut
     # SRT frame numbering is 1-indexed; video is 0-indexed
     cut_start_adjusted -= 1
@@ -449,22 +462,17 @@ def cut_and_save_video(
             logger.info(f"Cut video saved to '{cut_video_path}'.")
         else:
             logger.error(f"ffmpeg exited with code {result.returncode} for '{filepaths['merged_video']}'.")
+            return False
 
         if debug:
             verify_cut(filepaths, cut_video_path, cut_start_adjusted, cut_end, logger)
 
     if int(rotation) != 0 and not debug:
-        temp_path = cut_video_path.with_name(cut_video_path.stem + '_temp' + cut_video_path.suffix)
-        rotation_cmd = [
-            'ffmpeg', '-v', 'quiet', '-i', str(temp_path), '-c', 'copy', '-map_metadata', '0',
-            '-metadata:s:v', f'rotate={rotation}', str(cut_video_path),
-        ]
         if dry_run:
-            logger.info(f"[DRY RUN] Would apply rotation {rotation}°: {shlex.join(rotation_cmd)}")
+            logger.info(f"[DRY RUN] Would mark '{cut_video_path}' as rotated by {rotation} degrees counter-clockwise.")
         else:
-            cut_video_path.rename(temp_path)
-            subprocess.run(rotation_cmd)
-            temp_path.unlink(missing_ok=True)
+            return set_video_rotation(cut_video_path, int(rotation), logger)
+    return True
 
 
 def verify_cut(
@@ -566,6 +574,11 @@ def _to_float(value: str) -> float:
     return float(m.group())
 
 
+def decimal_time(timestamp: str) -> str:
+    """Write the drone's '...:41,512,074' as '...:41.512074'; a time with a decimal point stays as it is."""
+    return re.sub(r'[.,](\d{3})(?:[.,](\d{3}))?$', lambda m: f".{m[1]}{m[2] or ''}", timestamp)
+
+
 def parse_srt(timestamp_line: str, log_line: str) -> dict:
     """Parse one DJI SRT subtitle block into a flat attribute dict.
 
@@ -604,7 +617,7 @@ def parse_srt(timestamp_line: str, log_line: str) -> dict:
             return default
 
     return {
-        'time':      timestamp_line,
+        'time':      decimal_time(timestamp_line),
         'iso':       _i('iso'),
         'shutter':   _s('shutter', 'unknown'),
         'fnum':      _f('fnum'),
@@ -633,8 +646,12 @@ def get_cuts(cuts_txt_path: Path, logger: logging.Logger) -> dict[int, tuple[int
 
     cuts = {}
     for cut_num, line in enumerate(lines, start=1):
-        cut_start = int(line[0].strip())
-        cut_end = int(line[1].strip())
+        try:
+            cut_start = int(line[0].strip())
+            cut_end = int(line[1].strip())
+        except (IndexError, ValueError):
+            logger.error(f"Cut {cut_num}: '{','.join(line)}' in '{cuts_txt_path}' is not of the form 'start, end[, rotation]'.")
+            return {}
         try:
             rotation = int(line[2].strip())
         except (IndexError, ValueError):
@@ -675,6 +692,12 @@ def get_and_save_adjusted_cuts(
     debug: bool = False,
     dry_run: bool = False,
 ) -> dict[int, tuple[int, int, int]]:
+    """Move every cut's start to the first keyframe at or after it and save the result.
+
+    A cut without one is left out. The comparison is made in whole frames: ffprobe gives the keyframe
+    times to a microsecond, so in seconds a start right at a keyframe could lie after it, and the cut
+    would lose the frames up to the next one.
+    """
     cap = cv2.VideoCapture(str(filepaths['merged_video']))
     fps = cap.get(cv2.CAP_PROP_FPS)
     frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
@@ -692,10 +715,17 @@ def get_and_save_adjusted_cuts(
         resolved_end = frame_count if cut_end == -1 else cut_end
         # SRT is 1-indexed; convert to 0-indexed for keyframe comparison
         cut_start_0 = cut_start - 1
-        diffs = key_frames_arr - cut_start_0 / fps
+        diffs = np.round(key_frames_arr * fps) - cut_start_0
+        if not (diffs >= 0).any():
+            logger.error(f"Cut {cut_num}: there is no keyframe at or after frame {cut_start}; leaving this cut out.")
+            continue
         i_closest = int(np.where(diffs >= 0, diffs, np.inf).argmin())
         closest_kf = float(key_frames[i_closest])
         cut_start_adjusted = round(closest_kf * fps) + 1  # back to 1-indexed
+        if cut_start_adjusted >= resolved_end:
+            logger.error(f"Cut {cut_num}: the first keyframe at or after frame {cut_start} is frame {cut_start_adjusted}, "
+                         f"which is not before the cut end ({resolved_end}); leaving this cut out.")
+            continue
 
         all_cuts_adjusted[cut_num] = (cut_start_adjusted, resolved_end, rotation)
         if debug or dry_run:
@@ -767,7 +797,7 @@ def parse_cli_args() -> argparse.Namespace:
     parser.add_argument('--name-filter', '-nf', type=str, default='merged',
                         help="Keyword in the video filename used to identify merged sessions (default: 'merged').")
     parser.add_argument('--cleanup', action='store_true',
-                        help="Delete all merged source files (video + SRT flight log) after all cuts are complete; prompts for confirmation before deleting (default: off).")
+                        help="Delete the merged source files (video + SRT flight log) of every session whose cuts all succeeded; prompts for confirmation before deleting (default: off).")
     parser.add_argument('--dry-run', '-dr', action='store_true',
                         help="Simulate the full pipeline without writing any files or running ffmpeg; logs all actions that would be taken (default: off).")
     parser.add_argument('--jump-ms', '-jm', type=float, default=fl.DEFAULT_JUMP_MS,
@@ -796,17 +826,23 @@ def main() -> None:
         logger.warning(f"No *{args.name_filter}* video files found under '{args.data_dir}'.")
         return
 
+    completed, failed = [], []
     for video_path in tqdm(merged_videos, desc="Processing sessions", unit="video"):
         filepaths = find_session_files(video_path, logger)
         if filepaths is None:
             continue
         logger.info(f"Processing '{video_path}'.")
-        process_session(filepaths, location_map, args.debug, args.dry_run, logger, args.jump_ms)
+        complete = process_session(filepaths, location_map, args.debug, args.dry_run, logger, args.jump_ms)
+        (completed if complete else failed).append(video_path)
 
     if args.cleanup:
-        _cleanup_merged_files(merged_videos, args.dry_run, logger)
+        _cleanup_merged_files(completed, args.dry_run, logger)
 
     logger.notice(f"Done: {'(dry-run) ' if args.dry_run else ''}processed {len(merged_videos)} merged video session(s).")
+    if failed:
+        listed = '\n  '.join(str(video_path) for video_path in failed)
+        logger.error(f"{len(failed)} session(s) could not be cut completely:\n  {listed}")
+        sys.exit(1)
 
 
 if __name__ == '__main__':

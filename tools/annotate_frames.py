@@ -116,14 +116,16 @@ Notes:
 
 import argparse
 import logging
+import sys
 from pathlib import Path
 
 import cv2
+import yaml
 from ultralytics import YOLO
 from ultralytics.utils.checks import check_yolo
 
 from geotrax.utils.cli_utils import DEFAULT_CFG
-from geotrax.utils.config_utils import load_config, resolve_class_names, resolve_model_path
+from geotrax.utils.config_utils import load_config, resolve_class_names, resolve_config_path, resolve_model_path
 from geotrax.utils.logging_utils import setup_logger
 
 
@@ -141,27 +143,40 @@ def parse_class_conf(pairs: list[str]) -> dict[int, float]:
     return class_conf
 
 
+def load_detection_config(cfg: Path, logger: logging.Logger) -> tuple[dict, str, dict | str | None]:
+    """Return the Ultralytics settings, the model and the class-name override of a config file.
+
+    A pipeline config keeps its Ultralytics settings in the 'ultralytics:' section, and its model and
+    class names in 'extraction:'. A flat Ultralytics YAML has no such sections, so load_config would
+    complete it with those of the bundled config and its own settings would go unused; it is told
+    apart by holding no section, i.e. no mapping under the name of one ('batch' and 'tracker' are
+    also plain Ultralytics settings), and taken as it is, with the bundled config's model if it names
+    none. A file that cannot be read is left to load_config, which reports it.
+    """
+    bundled = load_config(DEFAULT_CFG, logger)
+    try:
+        with open(resolve_config_path(cfg), 'rb') as f:
+            flat = yaml.safe_load(f)
+    except (OSError, yaml.YAMLError):
+        flat = None
+    if flat and isinstance(flat, dict) and not any(isinstance(flat.get(section), dict) for section in bundled):
+        return flat, flat.get('model') or bundled['extraction']['model'], None
+
+    config = load_config(cfg, logger)
+    return config['ultralytics'], config['extraction']['model'], config['extraction']['class_rename']
+
+
 def run_annotator(args: argparse.Namespace, logger: logging.Logger) -> None:
-    """Run the annotator."""
-    if args.cfg:
-        config = load_config(args.cfg, logger)
-    else:
-        logger.error("Error loading the configuration.")
-        return
+    """Run the annotator.
 
-    # The model and class-rename overrides live in the 'extraction:' section of a pipeline config
-    # (absent for a flat Ultralytics YAML); capture them before narrowing to 'ultralytics:' below.
-    extraction_cfg = config.get('extraction', {}) if isinstance(config, dict) else {}
-    cfg_model = extraction_cfg.get('model')
-    cfg_class_rename = extraction_cfg.get('class_rename')
-
-    # Use the 'ultralytics:' section of a geo-trax pipeline config; fall back to a flat
-    # Ultralytics YAML if the user supplies one directly.
-    config = config.get('ultralytics', config)
+    A class-name override (CLI > config) is applied to every result, so that saved visualizations use
+    the custom labels too; a class it leaves out is labelled with its ID, as in 'geotrax visualize'.
+    """
+    config, cfg_model, cfg_class_rename = load_detection_config(args.cfg, logger)
     config['mode'] = 'predict'  # the pipeline config uses mode: track; the annotator only predicts
     # A CLI --model override takes precedence over the config value; either form (local path or
     # hf:// reference) is resolved to a concrete local file (auto-downloaded and cached if hf://).
-    config['model'] = str(resolve_model_path(args.model or cfg_model or config.get('model'), logger))
+    config['model'] = str(resolve_model_path(args.model or cfg_model, logger))
 
     # Apply CLI overrides to config
     if args.conf is not None:
@@ -185,12 +200,12 @@ def run_annotator(args: argparse.Namespace, logger: logging.Logger) -> None:
 
     model = load_detector(config, logger)
 
-    # Apply a class-name override (CLI > config) to the model so saved visualizations use the custom
-    # labels. Without an override the model keeps its own embedded names.
+    class_names = None
     if args.class_names is not None or cfg_class_rename is not None:
-        model.names, _ = resolve_class_names(
+        class_names, _ = resolve_class_names(
             Path(config['model']), args.class_names, cfg_class_rename, config.get('classes'), logger
         )
+        class_names = {**{class_id: str(class_id) for class_id in model.names}, **class_names}
 
     output_dir = Path(args.annotations) if args.annotations else args.source.parent / "pre-labels"
     output_dir.mkdir(exist_ok=True, parents=True)
@@ -213,6 +228,9 @@ def run_annotator(args: argparse.Namespace, logger: logging.Logger) -> None:
             logger.info(f"Annotation already exists, skipping '{annotation_path.name}' (use --overwrite to regenerate).")
             skipped += 1
             continue
+
+        if class_names is not None:
+            result.names = class_names
 
         # Apply per-class confidence filtering (post-inference).
         # Filters result.boxes so that annotations, visualizations, and masked images stay consistent.
@@ -277,14 +295,14 @@ def run_annotator(args: argparse.Namespace, logger: logging.Logger) -> None:
 def load_detector(config: dict, logger: logging.Logger) -> YOLO:
     """Load the detection model."""
     try:
-        model = YOLO(model=config['model'], task=config['task'])
+        model = YOLO(model=config['model'], task=config.get('task'))
     except Exception as e:
-        logger.error(f"Error loading detection model: {e}")
-        return
+        logger.critical(f"Error loading detection model: {e}")
+        sys.exit(1)
     else:
         logger.info(f"Detection model '{config['model']}' loaded successfully.")
 
-    check_yolo(device=config['device'])
+    check_yolo(device=config.get('device') or '')
 
     return model
 
