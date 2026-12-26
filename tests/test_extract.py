@@ -10,6 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import cv2
 import numpy as np
 import pytest
 import torch
@@ -21,7 +22,9 @@ from ultralytics.trackers.track import TRACKER_MAP, _frame_dt
 
 from geotrax.extract import (
     ClassConf,
+    ExtractionError,
     add_processing_args,
+    detect_track_stabilize,
     aggregate_results,
     calculate_unique_classes,
     class_conf_mask,
@@ -34,6 +37,8 @@ from geotrax.extract import (
     resolve_class_conf,
     resolve_detection_device,
     resolve_max_gap,
+    track_with_model,
+    update_progress_bar,
 )
 from geotrax.utils.config_utils import load_config
 from geotrax.utils.constants import DEFAULT_FRAME_RATE, DEFAULT_TRACK_BUFFER
@@ -689,3 +694,123 @@ def test_an_empty_detection_device_falls_back_to_apple_gpu_only_without_cuda(dev
             patch('torch.backends.mps.is_available', return_value=mps):
         resolve_detection_device(cfg, logging.getLogger(__name__))
     assert cfg['device'] == (device if expected is None else expected)
+
+
+# --- reading the video -------------------------------------------------------
+
+def _track(tmp_path, frames=10, cut_frame_left=0, stated_frames=None):
+    """Run the extraction loop on a small synthetic video with a detector that finds nothing."""
+    video = tmp_path / 'A1.avi'
+    writer = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*'MJPG'), 5, (64, 48))
+    for _ in range(frames):
+        writer.write(np.zeros((48, 64, 3), dtype=np.uint8))
+    writer.release()
+    empty = SimpleNamespace(boxes=Results(np.zeros((48, 64, 3)), path='', names={}, boxes=torch.zeros((0, 7))).boxes, speed={'inference': 1.0})
+    model = SimpleNamespace(add_callback=lambda *_: None, track=lambda *_, **__: [empty])
+    config = load_config('default', logger)
+    config['extraction']['stabilize'] = False
+    config['args'] = argparse.Namespace(source=video, cut_frame_left=cut_frame_left, cut_frame_right=None, verbose=False)
+    capture = cv2.VideoCapture(str(video))
+    stated = {cv2.CAP_PROP_FRAME_COUNT: stated_frames} if stated_frames else {}
+    reader = SimpleNamespace(
+        isOpened=capture.isOpened, read=capture.read, release=capture.release,
+        get=lambda prop: stated.get(prop, capture.get(prop)),
+    )
+
+    with patch('geotrax.extract.cv2.VideoCapture', return_value=reader):
+        return track_with_model(model, {'main': config, 'ultralytics': config['ultralytics'], 'stabilo': config['stabilo']}, logger)
+
+
+def test_a_video_without_vehicles_gives_no_tracks(tmp_path, caplog):
+    tracks, _ = _track(tmp_path)
+    assert tracks.size == 0
+    assert 'could be read' not in caplog.text
+
+
+def test_a_start_past_the_end_of_the_video_is_an_error(tmp_path):
+    """Zero processed frames would otherwise be recorded as a video without vehicles."""
+    with pytest.raises(ExtractionError, match='10 frame.s. could be read, starting from cut_frame_left=50'):
+        _track(tmp_path, cut_frame_left=50)
+
+
+def test_a_frame_range_that_ends_before_it_starts_is_an_error():
+    """It would otherwise process one frame and be recorded as a video without vehicles."""
+    args = argparse.Namespace(source=Path('A1.mp4'), cut_frame_left=20, cut_frame_right=10)
+    with patch('geotrax.extract.load_config_all', return_value={}), \
+            pytest.raises(ExtractionError, match='cut_frame_right=10 lies before cut_frame_left=20'):
+        detect_track_stabilize(args, logger)
+
+
+@pytest.mark.parametrize('stated, warned', [(15, False), (16, True)])
+def test_a_video_that_ends_over_a_second_early_is_reported(tmp_path, caplog, stated, warned):
+    _track(tmp_path, stated_frames=stated)
+    assert ('Only 10 of the' in caplog.text) is warned
+
+
+def _stabilized_tracks(tmp_path, mask_use):
+    """Track two still vehicles over a textured, slowly moving clip with the real Stabilizer."""
+    texture = cv2.resize(np.random.default_rng(0).integers(0, 255, (60, 80, 3), dtype=np.uint8), (640, 480),
+                         interpolation=cv2.INTER_NEAREST)
+    video = tmp_path / 'A1.avi'
+    writer = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*'MJPG'), 5, (640, 480))
+    for shift in range(4):
+        writer.write(np.roll(texture, 3 * shift, axis=1))
+    writer.release()
+    boxes = torch.tensor([[100., 100, 140, 120, 1, 0.9, 0], [300, 200, 340, 220, 2, 0.9, 1]])
+    result = SimpleNamespace(boxes=Results(texture, path='', names={}, boxes=boxes).boxes, speed={'inference': 1.0})
+    model = SimpleNamespace(add_callback=lambda *_: None, track=lambda *_, **__: [result])
+    config = load_config('default', logger)
+    config['stabilo']['mask_use'] = mask_use
+    config['args'] = argparse.Namespace(source=video, cut_frame_left=0, cut_frame_right=None, verbose=False)
+    return track_with_model(model, {'main': config, 'ultralytics': config['ultralytics'], 'stabilo': config['stabilo']}, logger)
+
+
+@pytest.mark.parametrize('mask_use', [True, False])
+def test_boxes_are_stabilized_with_and_without_the_vehicle_mask(tmp_path, mask_use):
+    tracks, transforms = _stabilized_tracks(tmp_path, mask_use)
+    assert tracks.shape == (8, 12)
+    assert transforms.shape == (3, 10)
+    expected = tracks[:, 2] - 3 * tracks[:, 0]
+    assert np.allclose(tracks[:, 6], expected, atol=1.0)
+
+
+def test_the_verbose_progress_bar_shows_a_class_without_a_name_by_its_id():
+    shown = {}
+    config = {'args': argparse.Namespace(verbose=True), 'class_names': {0: 'vehicle'}}
+    speed = {'preprocess': 1.0, 'inference': 1.0, 'postprocess': 1.0}
+    update_progress_bar(SimpleNamespace(set_postfix=shown.update), {0: 4, 2: 1}, speed, [], config)
+    assert (shown['vehic'], shown['2']) == (4, 1)
+
+
+def test_outdated_georeferenced_results_go_with_the_tracks(tmp_path, caplog):
+    """Plots and aggregation would otherwise still use the vehicles of the earlier extraction."""
+    results = tmp_path / 'results'
+    results.mkdir()
+    (results / 'A1.csv').write_text('Vehicle_ID,Vehicle_Class\n1,0\n')
+    (results / 'A1_geo_transf.txt').write_text('1,0,0,0,1,0,0,0,1\n')
+    (results / 'A2.csv').write_text('Vehicle_ID,Vehicle_Class\n1,0\n')
+    _run_save_results(tmp_path, {'folder': 'results'})
+    assert sorted(p.name for p in results.iterdir()) == ['A1.yaml', 'A2.csv']
+    assert 'A1.csv' in caplog.text
+
+
+def test_a_flight_log_at_the_result_path_is_never_removed(tmp_path):
+    (tmp_path / 'A1.csv').write_text('frame,timestamp\n0,a\n')
+    _run_save_results(tmp_path, {'folder': '.'})
+    assert (tmp_path / 'A1.csv').read_text() == 'frame,timestamp\n0,a\n'
+
+
+@pytest.mark.parametrize('extraction, refused', [
+    ({'stabilize': True, 'save_stab': True}, True),
+    ({'stabilize': True, 'save_stab': False}, False),
+    ({'stabilize': False, 'save_stab': True}, False),
+])
+def test_tracks_and_transforms_must_not_share_a_file(tmp_path, extraction, refused):
+    config = _metadata_config(tmp_path / 'A1.mp4', {'folder': 'results', 'tracks_postfix': '', 'stab_transform_postfix': ''},
+                              extraction=extraction)
+    args = SimpleNamespace(source=tmp_path / 'A1.mp4', cut_frame_left=0, cut_frame_right=None)
+    with patch('geotrax.extract.load_config_all', return_value=config), \
+            patch('geotrax.extract.resolve_class_conf', side_effect=LookupError('went on')), \
+            pytest.raises(ExtractionError if refused else LookupError) as error:
+        detect_track_stabilize(args, logger)
+    assert ('stab_transform_postfix' in str(error.value)) is refused

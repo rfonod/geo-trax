@@ -38,7 +38,9 @@ The input can be a CSV, a video, or a folder. A folder is searched recursively, 
 - `Mean_Speed`/`Max_Speed` in km/h;
 - the median `Vehicle_Length`/`Vehicle_Width` in meters.
 
-Each line's vertices are ordered by `Frame_Number` for per-video CSVs and by `Local_Time` for aggregated datasets. A vehicle with fewer than two valid points cannot form a line and is skipped, with a count in the log; rows without valid coordinates are dropped with a warning.
+Each line's vertices are ordered by `Frame_Number` for per-video CSVs and by `Local_Time`, also across midnight, for aggregated datasets. A vehicle with fewer than two valid points cannot form a line and is skipped, with a count in the log; rows without valid coordinates are dropped with a warning.
+
+A CSV does not name the CRS of its `Local_X`/`Local_Y`, so `--crs local` needs the `target_crs` the video was georeferenced with; the command warns when they do not match `Latitude`/`Longitude`.
 
 GeoJSON ([RFC 7946](https://datatracker.ietf.org/doc/html/rfc7946)) expects WGS84, so `--crs local` with `--format geojson` is written but warned about. Prefer GeoPackage for large datasets: GeoJSON is text and grows quickly in points mode.
 

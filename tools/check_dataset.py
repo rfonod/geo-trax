@@ -44,7 +44,8 @@ Output:
 
 Notes:
 - Processes files recursively in subdirectories if no CSV files found in root
-- Links violations to source videos using Vehicle_ID mapping
+- Links violations to source videos using Vehicle_ID mapping; this needs the DATASET folder that
+  'geotrax aggregate' creates next to PROCESSED, and the source columns stay empty without it
 - Reports maximum violation per vehicle to avoid duplicate entries
 """
 
@@ -56,14 +57,14 @@ from pathlib import Path
 import pandas as pd
 import tqdm
 
-from geotrax.aggregate import trace_dataset_vehicle
+from geotrax.aggregate import find_source_video, trace_dataset_vehicle
 from geotrax.utils.cli_utils import DEFAULT_CFG
 from geotrax.utils.config_utils import load_config
-from geotrax.utils.file_utils import DEFAULT_OUTPUT
+from geotrax.utils.file_utils import DEFAULT_OUTPUT, is_sidecar_file
 from geotrax.utils.logging_utils import setup_logger
 
 
-def find_source_id(dataset_filepath: Path, vehicle_id: int, logger: logging.Logger, processed_folder: Path | None = None, folder_name: str = None) -> tuple:
+def find_source_id(dataset_filepath: Path, vehicle_id: int, logger: logging.Logger, processed_folder: Path | None = None, output_cfg: dict | None = None) -> tuple:
     """
     Trace an aggregated-dataset vehicle ID back to its original ID and source video, by
     reversing the per-drone ID offset applied during aggregation. The offsets are replayed by
@@ -74,29 +75,30 @@ def find_source_id(dataset_filepath: Path, vehicle_id: int, logger: logging.Logg
         return None, None
 
     processed_folder = get_processed_folder(dataset_filepath, processed_folder)
-    folder = folder_name or DEFAULT_OUTPUT['folder']
+    if processed_folder is None:
+        return None, None
+    output_cfg = output_cfg or DEFAULT_OUTPUT
+    folder = output_cfg.get('folder', DEFAULT_OUTPUT['folder'])
     source_results, source_id = trace_dataset_vehicle(processed_folder, dataset_filepath.stem, vehicle_id, folder, logger)
     if source_results is None:
         return None, None
-    return source_id, source_results.parents[1] / (source_results.stem + '.MP4')
+    return source_id, find_source_video(source_results, output_cfg)
 
 
-def get_processed_folder(source: Path, processed_folder: Path | None) -> Path:
+def get_processed_folder(source: Path, processed_folder: Path | None) -> Path | None:
     """
-    Resolve the PROCESSED folder from the provided path or the default folder structure.
+    Resolve the PROCESSED folder from the provided path or the default folder structure. Returns None
+    when the source does not lie in a DATASET folder.
     """
     if processed_folder is None:
-        processed_folder = source.parent
+        processed_folder = source.absolute().parent
         while processed_folder != processed_folder.parent:
             if processed_folder.name == 'DATASET':
                 break
             processed_folder = processed_folder.parent
 
         if processed_folder.name != 'DATASET':
-            print(f"Failed to find the processed folder for source {source}. "
-                  f"Use the --processed-folder argument to provide a custom path or "
-                  f"ensure the default folder structure.")
-            sys.exit(1)
+            return None
 
         processed_folder = processed_folder.parent / 'PROCESSED'
 
@@ -108,12 +110,11 @@ def validate_speed_acceleration(args: argparse.Namespace, logger: logging.Logger
     Check the dataset for high speed and acceleration values.
     """
     out_cfg = load_config(args.cfg, logger).get('output', DEFAULT_OUTPUT)
-    folder_name = out_cfg.get('folder', DEFAULT_OUTPUT['folder'])
     csv_files = determine_files_to_process(args.input, logger)
-    check_for_excessive_values(csv_files, args, logger, folder_name=folder_name)
+    check_for_excessive_values(csv_files, args, logger, output_cfg=out_cfg)
 
 
-def check_for_excessive_values(csv_files: list, args: argparse.Namespace, logger: logging.Logger, folder_name: str = None) -> None:
+def check_for_excessive_values(csv_files: list, args: argparse.Namespace, logger: logging.Logger, output_cfg: dict | None = None) -> None:
     """
     Check for excessive speed and acceleration values in the dataset files.
     """
@@ -136,14 +137,18 @@ def check_for_excessive_values(csv_files: list, args: argparse.Namespace, logger
         acc_violations = acc_violations.loc[acc_violations['Vehicle_Acceleration'].abs().groupby(acc_violations['Vehicle_ID']).idxmax()]
         acceleration_violations_df = pd.concat([acceleration_violations_df, acc_violations], ignore_index=True)
 
+    untraceable = [f for f in csv_files if get_processed_folder(f, None) is None]
+    if untraceable and not (speed_violations_df.empty and acceleration_violations_df.empty):
+        logger.warning(f"No DATASET folder above '{untraceable[0]}', so the source videos of its vehicles are not listed.")
+
     logger.notice(f"Checking for excessive speed values above {args.speed_threshold} km/h in the dataset...")
-    report_violations(speed_violations_df, 'speed', logger, folder_name=folder_name)
+    report_violations(speed_violations_df, 'speed', logger, output_cfg=output_cfg)
 
     logger.notice(f"Checking for excessive absolute acceleration values above {args.acceleration_threshold} m/s^2 in the dataset...")
-    report_violations(acceleration_violations_df, 'acceleration', logger, folder_name=folder_name)
+    report_violations(acceleration_violations_df, 'acceleration', logger, output_cfg=output_cfg)
 
 
-def report_violations(violations_df: pd.DataFrame, violation_type: str, logger: logging.Logger, folder_name: str = None) -> None:
+def report_violations(violations_df: pd.DataFrame, violation_type: str, logger: logging.Logger, output_cfg: dict | None = None) -> None:
     """
     Report violations found in the dataset.
     """
@@ -158,7 +163,7 @@ def report_violations(violations_df: pd.DataFrame, violation_type: str, logger: 
         violations_df = violations_df.sort_values(by='Vehicle_Speed', ascending=False)
 
     for index, row in violations_df.iterrows():
-        source_id, source_video = find_source_id(Path(row['Dataset']), row['Vehicle_ID'], logger, folder_name=folder_name)
+        source_id, source_video = find_source_id(Path(row['Dataset']), row['Vehicle_ID'], logger, output_cfg=output_cfg)
         violations_df.at[index, 'Dataset'] = row['Dataset'].name
         if source_id is None:
             continue
@@ -167,13 +172,13 @@ def report_violations(violations_df: pd.DataFrame, violation_type: str, logger: 
 
     suppress_logging_format(logger)
     with pd.option_context('display.max_colwidth', None):
-        logger.warning("\n%s", repr(violations_df))
+        logger.warning("\n%s", violations_df.to_string())
     restore_logging_format(logger)
 
 
 def determine_files_to_process(input_path: Path, logger: logging.Logger) -> list:
     """
-    Collect the files to process based from the input path.
+    Collect the files to process from the input path, without the '._*' files that macOS writes on some drives.
     """
     if not input_path.exists():
         logger.critical(f"File or directory '{input_path}' not found.")
@@ -181,12 +186,12 @@ def determine_files_to_process(input_path: Path, logger: logging.Logger) -> list
 
     csv_files = [input_path]
     if input_path.is_dir():
-        csv_files = [f for f in input_path.iterdir() if f.suffix.lower() == '.csv']
+        csv_files = [f for f in input_path.iterdir() if f.suffix.lower() == '.csv' and not is_sidecar_file(f)]
         if len(csv_files) == 0:
             logger.info(f"No .csv files found in the directory '{input_path}'. Searching for subfolders...")
             sub_folders = [f for f in input_path.iterdir() if f.is_dir()]
             for folder in sub_folders:
-                csv_files.extend([f for f in folder.iterdir() if f.suffix.lower() == '.csv'])
+                csv_files.extend([f for f in folder.iterdir() if f.suffix.lower() == '.csv' and not is_sidecar_file(f)])
         if len(csv_files) == 0:
             logger.error(f"No .csv files found in the directory '{input_path}'. Skipping...")
             sys.exit(1)

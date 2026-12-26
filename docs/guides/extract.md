@@ -38,7 +38,7 @@ geotrax extract path/to/video.mp4 --tile 1080 1920
 
 The `gsd` default (0.0545 m/px) matches a DJI Mavic 3 at 140 to 150 m and 4K; re-tune it for other altitudes or cameras, as described in [Your own data](own-data.md#settings-to-adapt).
 
-The stabilization reference frame is the first processed frame, `cut_frame_left`. It is recorded in the run metadata, and [georeferencing](georeference.md) and [visualization](visualize.md) read it from there, so they stay consistent with the stabilized coordinates even if they run with a different frame range.
+The stabilization reference frame is the first processed frame, `cut_frame_left`. It is recorded in the run metadata, and [georeferencing](georeference.md) and [visualization](visualize.md) read it from there, so they stay consistent with the stabilized coordinates even if they run with a different frame range. A range that contains no frame of the video is an error.
 
 ## Outputs
 
@@ -86,4 +86,4 @@ Each matrix maps frame `frame_id` to the reference frame. The first row is frame
 
 A record of the run (geo-trax version, time, source video, config file, model and class names) and of every setting as the run used it, with all CLI flags and `--set` overrides applied, so it records the run rather than the file it started from. See [What a run records](configuration.md#what-a-run-records).
 
-A tracking or saving failure leaves no tracks file and makes `extract` exit with status 1, so `batch` never treats a failed run as done. A video in which nothing was detected also leaves no tracks file, but `extract` exits with status 0 and the run metadata records zero vehicles; `batch`, `georeference` and `visualize` then treat the video as done, with nothing to process. All options are in the [CLI reference](../reference/cli/extract.md).
+A tracking or saving failure leaves no tracks file and makes `extract` exit with status 1, so `batch` never treats a failed run as done. A video in which nothing was detected also leaves no tracks file, but `extract` exits with status 0 and the run metadata records zero vehicles; `batch`, `georeference` and `visualize` then treat the video as done, with nothing to process. Georeferenced results that an earlier run left for it are removed, so plots and aggregated datasets cannot go on using them. All options are in the [CLI reference](../reference/cli/extract.md).

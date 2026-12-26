@@ -78,7 +78,7 @@ from geotrax.extract import estimate_vehicle_dimensions
 from geotrax.utils.cli_utils import DEFAULT_CFG
 from geotrax.utils.config_utils import load_config
 from geotrax.utils.constants import VIDEO_FORMATS
-from geotrax.utils.file_utils import DEFAULT_OUTPUT, detect_delimiter, get_output_dir
+from geotrax.utils.file_utils import DEFAULT_OUTPUT, detect_delimiter, get_output_dir, is_sidecar_file
 from geotrax.utils.logging_utils import setup_logger
 
 DEFAULT_CLASS_NAMES = ['Car', 'Bus', 'Truck', 'Motorcycle', 'Pedestrian', 'Bicycle']
@@ -145,6 +145,8 @@ def process_dir(directory, args, logger, cfg):
     folder_name = cfg['folder_name']
     all_class_ratios = {}
     for file in sorted(directory.iterdir()):
+        if is_sidecar_file(file):
+            continue
         if file.is_file():
             class_ratios = process_file(file, args, logger, cfg)
             all_class_ratios = append_results(all_class_ratios, class_ratios)

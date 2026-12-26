@@ -77,6 +77,7 @@ Notes:
 import argparse
 import fnmatch
 import logging
+import sys
 from pathlib import Path
 
 import cv2
@@ -91,14 +92,14 @@ from geotrax.utils.cli_utils import DEFAULT_CFG
 from geotrax.utils.config_utils import load_config
 from geotrax.utils.file_utils import (
     DEFAULT_OUTPUT,
+    companion_video,
     detect_delimiter,
     determine_location_id,
     get_output_dir,
+    is_sidecar_file,
     output_folder_exclusion,
 )
 from geotrax.utils.logging_utils import setup_logger
-
-VIDEO_SUFFIX = '.MP4' # video file format to report in the output file
 
 
 def find_master_frames(args: argparse.Namespace, logger: logging.Logger) -> None:
@@ -164,7 +165,7 @@ def find_all_flight_logs(
         if item.is_dir():
             if item.name not in folders_exclude and item.resolve() not in excluded_dirs:
                 flight_logs.extend(find_all_flight_logs(item, match_pattern, folders_exclude, logger, excluded_dirs))
-        elif item.is_file() and fnmatch.fnmatch(item.name.lower(), match_pattern.lower()):
+        elif item.is_file() and not is_sidecar_file(item) and fnmatch.fnmatch(item.name.lower(), match_pattern.lower()):
             flight_logs.append(item)
 
     if not flight_logs:
@@ -186,7 +187,7 @@ def extract_ref_frame_data(flight_logs: list, args: argparse.Namespace, logger: 
         delimiter = detect_delimiter(flight_log)
         df = pd.read_csv(flight_log, delimiter=delimiter)
         location_id = determine_location_id(flight_log)
-        video_path = flight_log.relative_to(args.input_folder).with_suffix(VIDEO_SUFFIX)
+        video_path = companion_video(flight_log).relative_to(args.input_folder)
 
         try:
             longitude = df.loc[df['frame'] == args.ref_frame, 'longitude'].values[0]
@@ -210,6 +211,9 @@ def extract_ref_frame_data(flight_logs: list, args: argparse.Namespace, logger: 
 
     df = pd.DataFrame(data, columns=['location_id', 'video_path', 'longitude', 'latitude', 'x_local', 'y_local',
                                      'relative_altitude', 'number_of_objects', 'covered_area_by_objects', 'reference_frame'])
+    if df.empty:
+        logger.critical(f"No usable flight logs found in '{args.input_folder}'.")
+        sys.exit(1)
 
     for location_id in df['location_id'].unique():
         df_location = df.loc[df['location_id'] == location_id]
@@ -226,7 +230,7 @@ def extract_ref_frame_data(flight_logs: list, args: argparse.Namespace, logger: 
 
     df['distance_to_mean_location'] = df['distance_to_mean_location'].round(3)
     df['distance_to_mean_altitude'] = df['distance_to_mean_altitude'].round(3)
-    df.sort_values(by=['location_id', 'video_path'], inplace=True)
+    df = df.sort_values(by=['location_id', 'video_path'])
 
     columns_order = ['location_id', 'video_path', 'distance_to_mean_location', 'distance_to_mean_altitude',
                      'number_of_objects', 'covered_area_by_objects', 'longitude', 'latitude',
@@ -339,7 +343,7 @@ def visualize_best_master_frames(df_best: pd.DataFrame, df_all: pd.DataFrame, ou
     n_rows = n_location_ids // 5 + 1 if n_location_ids % 5 else n_location_ids // 5
     n_cols = 5 if n_location_ids > 5 else n_location_ids
 
-    fig, axs = plt.subplots(n_rows, n_cols, figsize=(5 * n_cols, 5 * n_rows))
+    fig, axs = plt.subplots(n_rows, n_cols, figsize=(5 * n_cols, 5 * n_rows), squeeze=False)
     axs = axs.flatten()
 
     global_min = np.inf

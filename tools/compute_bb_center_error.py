@@ -85,6 +85,7 @@ Notes:
 
 import argparse
 import logging
+import sys
 from collections import defaultdict
 from pathlib import Path
 
@@ -109,21 +110,27 @@ def compute_bb_center_error(args: argparse.Namespace, logger: logging.Logger) ->
         return
 
     images = list(args.source.glob("*.jpg"))
+    if not images:
+        logger.critical(f"No .jpg images found in {args.source}.")
+        sys.exit(1)
 
     if args.class_agnostic:
         # Class agnostic mode - single list of errors
         errors = []
         for image in tqdm.tqdm(images, desc="Processing images"):
             image_id = image.stem
-            image = cv2.imread(str(image))
-            image_height, image_width = image.shape[:2]
+            size = read_image_size(image, logger)
+            if size is None:
+                continue
+            image_width, image_height = size
 
             human_annotations = load_annotations(image_id, human_annotation_path, logger)
             predicted_annotations = load_annotations(image_id, predicted_annotation_path, logger)
             image_errors = compute_error(human_annotations, predicted_annotations, image_width, image_height)
             errors.extend(image_errors)
 
-        errors = np.array(errors)
+        errors = np.array(errors, dtype=float)
+        exit_without_matches(errors, logger)
         report_results(errors, logger)
         plot_error_distribution(errors, args.source, args.save)
     else:
@@ -131,8 +138,10 @@ def compute_bb_center_error(args: argparse.Namespace, logger: logging.Logger) ->
         errors_by_class = defaultdict(list)
         for image in tqdm.tqdm(images, desc="Processing images"):
             image_id = image.stem
-            image = cv2.imread(str(image))
-            image_height, image_width = image.shape[:2]
+            size = read_image_size(image, logger)
+            if size is None:
+                continue
+            image_width, image_height = size
 
             human_annotations = load_annotations(image_id, human_annotation_path, logger)
             predicted_annotations = load_annotations(image_id, predicted_annotation_path, logger)
@@ -147,8 +156,25 @@ def compute_bb_center_error(args: argparse.Namespace, logger: logging.Logger) ->
             errors_by_class[class_id] = np.array(errors_by_class[class_id])
 
         # Report and plot per-class results
+        exit_without_matches(np.concatenate([[], *errors_by_class.values()]), logger)
         report_results_by_class(errors_by_class, logger)
         plot_error_distribution_by_class(errors_by_class, args.source, args.save)
+
+
+def exit_without_matches(errors, logger):
+    """Exit when no predicted box lies on a ground-truth box, which leaves nothing to compute or plot."""
+    if np.isnan(errors).all():
+        logger.critical(f"None of the {len(errors)} human annotations has a matching prediction; no errors to report.")
+        sys.exit(1)
+
+
+def read_image_size(image_path, logger):
+    """Return the (width, height) of an image, or None, with a warning, when it cannot be read."""
+    image = cv2.imread(str(image_path))
+    if image is None:
+        logger.warning(f"Could not read {image_path}; skipping it.")
+        return None
+    return image.shape[1], image.shape[0]
 
 
 def load_annotations(image_id, annotation_path, logger):
@@ -156,6 +182,7 @@ def load_annotations(image_id, annotation_path, logger):
 
     Ultralytics save_txt writes no file for a frame without detections, so a missing prediction file
     must count every ground-truth box of that image as missed (NaN), not drop the image or crash.
+    A confidence after the box, as saved with 'annotate_frames.py --save-conf', is ignored.
     """
     annotation_file = annotation_path / f"{image_id}.txt"
     if not annotation_file.exists():
@@ -165,7 +192,9 @@ def load_annotations(image_id, annotation_path, logger):
         lines = f.readlines()
     annotations = []
     for line in lines:
-        class_id, x, y, width, height = line.strip().split()
+        if not line.strip():
+            continue
+        class_id, x, y, width, height = line.split()[:5]
         class_id = int(class_id)
         x, y, width, height = map(float, [x, y, width, height])
         annotations.append((class_id, x, y, width, height))
@@ -407,14 +436,18 @@ def plot_error_distribution_by_class(errors_by_class, source, save=False):
 
 
 def plot_single_distribution(ax, errors, title_prefix):
-    """Plot a single error distribution on the given axis."""
+    """Plot a single error distribution on the given axis, or say so when its class has no matched box."""
     total_boxes = len(errors)
     errors_no_nan = errors[~np.isnan(errors)]
+    ax.set_title(f"{title_prefix} (n={total_boxes:,})", fontweight='bold', fontsize=14)
+    if len(errors_no_nan) == 0:
+        ax.text(0.5, 0.5, 'No matching predictions', transform=ax.transAxes, ha='center', va='center')
+        return
 
     mean_error = np.nanmean(errors)
     median_error = np.nanmedian(errors)
     std_error = np.nanstd(errors)
-    percentile_90 = np.percentile(errors_no_nan, 90) if len(errors_no_nan) > 0 else 0
+    percentile_90 = np.percentile(errors_no_nan, 90)
 
     # Plot all data points but with minimal visual footprint
     ax.plot(np.arange(len(errors_no_nan)), errors_no_nan, 'o', markersize=0.8, alpha=0.2,
@@ -467,7 +500,6 @@ def plot_single_distribution(ax, errors, title_prefix):
     # Improve labels and title
     ax.set_xlabel("Bounding box index", fontweight='bold', fontsize=12)
     ax.set_ylabel("Error (pixels)", fontweight='bold', fontsize=12)
-    ax.set_title(f"{title_prefix} (n={total_boxes:,})", fontweight='bold', fontsize=14)
 
     # Place legend in the best position to avoid data obstruction
     ax.legend(loc='upper right', frameon=True, fancybox=True, framealpha=0.9, fontsize=10)

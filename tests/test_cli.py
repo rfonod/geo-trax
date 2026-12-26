@@ -5,10 +5,13 @@
 
 import subprocess
 import sys
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
-from geotrax.cli import COMMANDS, build_usage
+from geotrax import CFG_DIR
+from geotrax.cli import COMMANDS, build_usage, main
 
 
 def run_cli(*args):
@@ -64,3 +67,23 @@ def test_build_usage_contains_all_commands():
     assert isinstance(usage, str)
     for name in COMMANDS:
         assert name in usage
+
+
+def test_an_interrupted_command_exits_130_without_a_traceback(monkeypatch, capsys):
+    def interrupted():
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(sys, 'argv', ['geotrax', 'plot', 'x.csv'])
+    with patch('geotrax.cli.importlib.import_module', return_value=SimpleNamespace(main=interrupted)), \
+            pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 130
+    assert 'geotrax plot: interrupted' in capsys.readouterr().err
+
+
+def test_a_shown_preset_is_an_exact_copy_whatever_the_console_encoding(monkeypatch):
+    """Redirected on Windows, stdout encodes as cp1252, which lacks the box-drawing characters."""
+    monkeypatch.setenv('PYTHONIOENCODING', 'cp1252')
+    result = subprocess.run([sys.executable, '-m', 'geotrax', 'config', 'show', 'default'], capture_output=True, check=True)
+    printed = result.stdout.replace(b'\r\n', b'\n').rstrip(b'\n')
+    assert printed == (CFG_DIR / 'default.yaml').read_bytes().replace(b'\r\n', b'\n').rstrip(b'\n')

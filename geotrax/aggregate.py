@@ -57,10 +57,13 @@ Output:
 Notes:
 - The script expects CSV files to be located in a specific directory structure: date/drone_id/flight_session/results/
 - Vehicle IDs are automatically offset to ensure uniqueness across different drone data
-- Timestamps are converted to local time format (HH:MM:SS.fff)
+- Timestamps are converted to local time format (HH:MM:SS.fff); numeric ones, such as epoch seconds, are not
+  read as dates, and such a file is skipped with a warning
+- The rows of a vehicle keep the order of the video frames, also across midnight
 - Rows whose timestamp is undefined (frames missing from the drone flight log, written as
   '0000-00-00 00:00:00.000' by georeferencing) are dropped with a warning; the rest of the file is kept
-- Drone folders must be named 'D<number>'; results in other folders are skipped with a warning
+- Drone folders must be named 'D<number>'; results in other folders are skipped with a warning, and so are
+  files without a letter in their name, since it holds no location ID
 - An absolute output folder (cfg -> output -> folder) is not supported, since grouping relies on the
   per-video folder layout
 - Results without a 'Timestamp' column (georeferenced without the drone flight log) are skipped,
@@ -70,11 +73,14 @@ Notes:
   with interpolation disabled has no synthetic points
 - Road sections and lane numbers left empty by georeferencing without a segmentation file are kept empty
 - Lane numbers are standardized as strings
+- A file or group that fails with an error does not stop the others, but the command then exits with
+  status 1, as it does when nothing could be aggregated
 - Output files are organized by date and location for easy access
 """
 
 import argparse
 import logging
+import os
 import re
 import sys
 import zipfile
@@ -85,7 +91,8 @@ from tqdm import tqdm
 
 from geotrax.utils.cli_utils import add_common_args, finalize_cli_args
 from geotrax.utils.config_utils import load_config
-from geotrax.utils.file_utils import DEFAULT_OUTPUT, determine_location_id
+from geotrax.utils.constants import VIDEO_FORMATS
+from geotrax.utils.file_utils import DEFAULT_OUTPUT, atomic_output, determine_location_id, is_sidecar_file
 from geotrax.utils.logging_utils import setup_logger
 
 DATASET_COLUMNS = (
@@ -110,16 +117,21 @@ DATASET_COLUMNS = (
 
 
 def aggregate_results(args: argparse.Namespace, logger: logging.Logger) -> None:
-    """Aggregate the georeferenced results by day, location, and flight session."""
-    input_path = args.input
+    """Aggregate the georeferenced results by day, location, and flight session.
+
+    A group or file that fails with an error does not stop the others, but the command then exits 1,
+    as it does when nothing at all was aggregated. Files skipped by the documented rules are no error.
+
+    On a file system that ignores case, groups whose locations differ only in case ('A1' and 'a1') have the
+    same output file; the second one then fails instead of replacing the first.
+    """
+    input_path = Path(os.path.abspath(args.input))
     output_path = args.output_folder or input_path.parent / 'DATASET'
     logger.info(f"Starting aggregation process. Input folder: {input_path}, Output folder: {output_path}")
 
     if not input_path.exists():
         logger.critical(f"Input folder '{input_path}' does not exist.")
         sys.exit(1)
-
-    output_path.mkdir(parents=True, exist_ok=True)
 
     output_cfg = load_config(args.cfg, logger, args).get('output', DEFAULT_OUTPUT)
     folder_name = output_cfg.get('folder', DEFAULT_OUTPUT['folder'])
@@ -130,26 +142,27 @@ def aggregate_results(args: argparse.Namespace, logger: logging.Logger) -> None:
             f"output folder name."
         )
         sys.exit(1)
-    csv_files = list(input_path.rglob(f'**/{folder_name}/*.csv'))
+    csv_files = [path for path in input_path.rglob(f'**/{folder_name}/*.csv') if not is_sidecar_file(path)]
     if not csv_files:
         logger.critical(f"No CSV files found in '{input_path}'")
         sys.exit(1)
 
     file_groups = group_result_files(csv_files, folder_name, logger)
     total_unique_vehicles = 0
+    written = {}
+    failed = []
 
     pbar = tqdm(file_groups.items(), desc="Aggregating results", unit="aggregated file")
     for (date, location_id, flight_session), files in pbar:
         try:
             subfolder = output_path / f"{date}_{location_id}"
-            subfolder.mkdir(exist_ok=True)
             output_file = subfolder / f"{date}_{location_id}_{flight_session}.csv"
 
             dfs = []
             vehicle_id_offset = 0
 
             for file_path, drone_id in files:
-                df = load_source_rows(file_path, drone_id, logger)
+                df = load_source_rows(file_path, drone_id, logger, failed)
                 if df is None:
                     continue
                 df['Vehicle_ID'] = df['Vehicle_ID'] + vehicle_id_offset
@@ -163,29 +176,53 @@ def aggregate_results(args: argparse.Namespace, logger: logging.Logger) -> None:
                 )
 
             if dfs:
+                same_name = written.get(str(output_file).casefold())
+                if same_name is not None and output_file.exists() and output_file.samefile(same_name):
+                    raise ValueError(f"its file would replace '{same_name}' of this run; give the clips of a location one spelling")
+
                 result_df = pd.concat(dfs, ignore_index=True)
                 if 'Is_Interpolated' in result_df.columns:
                     result_df['Is_Interpolated'] = result_df['Is_Interpolated'].fillna(0).astype(int)
-                result_df.sort_values(['Vehicle_ID', 'Local_Time'], inplace=True)
+                result_df = result_df.sort_values('Vehicle_ID', kind='stable')
 
                 unique_vehicles = len(result_df['Vehicle_ID'].unique())
                 logger.info(f"Group {date}_{location_id}_{flight_session}: {unique_vehicles} unique vehicles and {len(result_df)} trajectory points.")
                 total_unique_vehicles += unique_vehicles
 
-                result_df.to_csv(output_file, index=False)
+                subfolder.mkdir(parents=True, exist_ok=True)
+                with atomic_output(output_file) as tmp_file:
+                    result_df.to_csv(tmp_file, index=False)
                 logger.info(f"Saved aggregated results to {output_file}")
 
                 zip_path = output_path / f"{date}_{location_id}.zip"
-                with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zipf:
-                    for file in subfolder.glob('*.csv'):
+                with atomic_output(zip_path) as tmp_file, zipfile.ZipFile(tmp_file, 'w', zipfile.ZIP_DEFLATED) as zipf:
+                    for file in sorted(subfolder.glob('*.csv')):
                         zipf.write(file, file.name)
                 logger.info(f"Created zip archive: {zip_path}")
+                written[str(output_file).casefold()] = output_file
 
         except Exception as e:
+            failed.append(f"{date}_{location_id}_{flight_session}")
             logger.error(f"Error processing group {date}_{location_id}_{flight_session}: {str(e)}")
 
     logger.info(f"Total number of unique vehicles detected: {total_unique_vehicles}")
-    logger.info("Aggregation process completed")
+    outcome = f'; {len(failed)} error(s), see above.' if failed else '.'
+    logger.notice(f"Aggregated {len(written)} of {len(file_groups)} group(s) into '{output_path}'{outcome}")
+    if failed or not written:
+        sys.exit(1)
+
+
+def get_clip_folder(results_csv: Path, folder_name: str) -> Path:
+    """Return the '<date>/<drone>/<session>' folder of a georeferenced CSV, which holds its video and output folder."""
+    return results_csv.parents[len(Path(folder_name).parts)]
+
+
+def find_source_video(results_csv: Path, output_cfg: dict) -> Path:
+    """Return the video a georeferenced CSV was made from, or '<clip>.MP4' in its folder when it is not there."""
+    clip_folder = get_clip_folder(results_csv, output_cfg.get('folder', DEFAULT_OUTPUT['folder']))
+    clip = results_csv.stem.removesuffix(output_cfg.get('georeferenced_postfix', DEFAULT_OUTPUT['georeferenced_postfix']))
+    videos = sorted(p for p in clip_folder.iterdir() if p.stem == clip and p.suffix.lower() in VIDEO_FORMATS)
+    return videos[0] if videos else clip_folder / f'{clip}.MP4'
 
 
 def group_result_files(csv_files: list, folder_name: str, logger: logging.Logger) -> dict:
@@ -198,14 +235,17 @@ def group_result_files(csv_files: list, folder_name: str, logger: logging.Logger
     file_groups = {}
     for file_path in csv_files:
         try:
-            date = file_path.parents[3].name
-            drone_id = file_path.parents[2].name
+            clip_folder = get_clip_folder(file_path, folder_name)
+            date = clip_folder.parents[1].name
+            drone_id = clip_folder.parent.name
             if not re.fullmatch(r'D\d+', drone_id):
                 raise ValueError(
                     f"drone folder '{drone_id}' is not named 'D<number>'; expected <date>/<drone>/<session>/"
                     f"{folder_name}/<file>.csv"
                 )
-            flight_session = file_path.parents[1].name
+            flight_session = clip_folder.name
+            if not any(char.isalpha() for char in file_path.stem):
+                raise ValueError("no location ID, the first letters of the file name")
             location_id = determine_location_id(file_path, logger)
             file_groups.setdefault((date, location_id, flight_session), []).append((file_path, drone_id))
         except Exception as e:
@@ -214,15 +254,21 @@ def group_result_files(csv_files: list, folder_name: str, logger: logging.Logger
     return {key: sorted(files, key=lambda x: (int(x[1][1:]), x[0])) for key, files in file_groups.items()}
 
 
-def load_source_rows(file_path: Path, drone_id: str, logger: logging.Logger) -> pd.DataFrame | None:
+def load_source_rows(
+    file_path: Path, drone_id: str, logger: logging.Logger, failed: list | None = None
+) -> pd.DataFrame | None:
     """Return the rows of one georeferenced CSV as they enter the aggregated dataset, or None if skipped.
 
     Vehicle_ID is left as in the source file; the caller applies the group's running offset. Every
     skipped file and dropped row therefore also changes the offsets of the files after it, which is
-    why trace_dataset_vehicle replays the offsets through this same function.
+    why trace_dataset_vehicle replays the offsets through this same function. A file that cannot be
+    read, or lacks a dataset column, is also skipped, and added to *failed* when given.
+
+    The rows of a vehicle are put in the order of the video frames, or, in a file without
+    Frame_Number, of the full timestamps. The time of day alone would misplace the rows after midnight.
     """
     try:
-        df = pd.read_csv(file_path)
+        df = pd.read_csv(file_path, dtype={'Road_Section': str})
         if df.empty:
             logger.warning(
                 f"Skipping '{file_path}': no trajectory rows (every vehicle was filtered out by "
@@ -245,6 +291,12 @@ def load_source_rows(file_path: Path, drone_id: str, logger: logging.Logger) -> 
                 f"time-aligned with the other drones of this group."
             )
             return None
+        if pd.api.types.is_numeric_dtype(df['Timestamp']):
+            logger.warning(
+                f"Skipping '{file_path}': its timestamps are numbers (such as {df['Timestamp'].iloc[0]}), not dates "
+                f"with a time. Write them as dates in the drone flight log and re-run 'geotrax georeference'."
+            )
+            return None
         if n_undefined:
             logger.warning(
                 f"Dropping {n_undefined} of {len(df)} rows from '{file_path}' with an undefined "
@@ -253,6 +305,8 @@ def load_source_rows(file_path: Path, drone_id: str, logger: logging.Logger) -> 
             df = df[timestamps.notna()].copy()
             timestamps = timestamps[timestamps.notna()]
         df['Local_Time'] = timestamps.dt.strftime('%H:%M:%S.%f').str[:-3]
+        frame_order = df['Frame_Number'] if 'Frame_Number' in df.columns else timestamps
+        df = df.assign(Frame_Order=frame_order).sort_values(['Vehicle_ID', 'Frame_Order'])
 
         df['Drone_ID'] = int(drone_id[1:])
         for optional_column in ('Road_Section', 'Lane_Number'):
@@ -269,7 +323,9 @@ def load_source_rows(file_path: Path, drone_id: str, logger: logging.Logger) -> 
             columns.append('Is_Interpolated')
         return df[columns]
     except Exception as e:
-        logger.warning(f"Error processing file {file_path}: {str(e)}")
+        logger.error(f"Error processing file {file_path}: {str(e)}")
+        if failed is not None:
+            failed.append(str(file_path))
         return None
 
 
@@ -278,14 +334,21 @@ def trace_dataset_vehicle(
 ) -> tuple:
     """Trace an aggregated-dataset Vehicle_ID back to its source CSV and per-video vehicle ID.
 
-    dataset_stem is the aggregated file's '<date>_<location>_<session>' stem. The group is rebuilt with
+    dataset_stem is the aggregated file's '<date>_<location>_<session>' stem. It is compared with the
+    name each group gets rather than split, since the date and session folders may contain underscores
+    themselves. The group is rebuilt with
     group_result_files and its offsets are replayed with load_source_rows, the same functions
     aggregate_results uses, so files skipped and rows dropped during aggregation shift the offsets
     exactly as they did then. Returns (source_csv, source_id), or (None, None) if the ID is not found.
     """
-    date, location_id, flight_session = dataset_stem.split('_')[0:3]
-    csv_files = list(processed_folder.rglob(f"{date}/*/{flight_session}/{folder_name}/*.csv"))
-    files = group_result_files(csv_files, folder_name, logger).get((date, location_id, flight_session), [])
+    csv_files = []
+    for path in processed_folder.rglob(f'*/D*/*/{folder_name}/*.csv'):
+        clip_folder = get_clip_folder(path, folder_name)
+        in_group = dataset_stem.startswith(f'{clip_folder.parents[1].name}_') and dataset_stem.endswith(f'_{clip_folder.name}')
+        if in_group and not is_sidecar_file(path):
+            csv_files.append(path)
+    file_groups = group_result_files(csv_files, folder_name, logger)
+    files = next((files for key, files in file_groups.items() if '_'.join(key) == dataset_stem), [])
 
     vehicle_id_offset = 0
     for file_path, drone_id in files:

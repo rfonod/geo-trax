@@ -35,7 +35,8 @@ These chains show how the tools compose around the `geotrax` stages:
 
 - **Footage → clips.** `merge_videos_and_logs` (per-session merge) → `cut_merged_videos_and_logs`
   (per-location clips) → `find_cut_video_issues` → `fix_timestamp_anomalies` (QA + auto-repair,
-  which call `recut_video_and_log` / `interpolate_missing_timestamps`) → `geotrax extract`.
+  which calls `recut_video_and_log`) → `geotrax extract`. `interpolate_missing_timestamps` fills
+  gaps in a clip's log.
 - **Georeferencing setup.** `subset_orthophoto` (orthophoto cutouts) + `find_master_frames`
   (reference frames) + `viz_segmentations` (verify lane/section overlays) → `geotrax georeference`.
 - **Detection training data.** `sample_frames` → manual labelling and/or `annotate_frames`
@@ -114,8 +115,9 @@ not log (a DJI clip's last frame, a cut-off or missing SRT) gets a placeholder e
 `[color_md : unlogged]`, timed on from the last logged frame at the frame rate, so no clip's
 telemetry is shifted onto the wrong frames (before v1.7.0, the frames of a flight's k-th clip
 carried the entry of the frame k later). A clip whose SRT does not hold one entry fewer than its
-frames, `COPIED` logs, and every jump of the drone's clock (`--jump-ms`) are reported. (Developed
-for Songdo, but assumes only DJI conventions.)
+frames, `COPIED` logs, and every jump of the drone's clock (`--jump-ms`) are reported. A session
+that could not be merged is listed at the end, and the exit status is then 1. (Developed for
+Songdo, but assumes only DJI conventions.)
 
 ```bash
 python tools/merge_videos_and_logs.py /path/to/RAW --output-dir /path/to/PROCESSED
@@ -127,8 +129,10 @@ python tools/merge_videos_and_logs.py /path/to/RAW --output-dir /path/to/PROCESS
 🟢 **General** — Cuts merged video + SRT files into per-location clips per a cuts specification,
 converting SRT records into per-clip CSV flight logs (entry n of the merged SRT is frame n of the
 merged video). Location names come from a user-supplied JSON map (not hardcoded); also `--dry-run`
-preview and `--cleanup` to delete merged sources. Reports a merged SRT written before v1.7.0 (one
-entry fewer per clip; merge it again), and the clock jumps that each cut follows or contains.
+preview and `--cleanup` to delete the merged sources of the sessions whose cuts all succeeded.
+A cut without a keyframe between its start and its end is left out and reported. Reports a merged
+SRT written before v1.7.0 (one entry fewer per clip; merge it again), and the clock jumps that each
+cut follows or contains.
 
 ```bash
 python tools/cut_merged_videos_and_logs.py /path/to/PROCESSED \
@@ -139,8 +143,8 @@ python tools/cut_merged_videos_and_logs.py /path/to/PROCESSED \
 
 🟢 **General** — Re-cuts a video and its companion CSV log to a frame range, via a cuts file or
 direct `--start`/`--end`. Defaults to keyframe-aligned cuts for codec efficiency (only the start
-moves to a keyframe; `--exact-cut` for exact frames), supports `--rotate`, and rebases CSV frame
-numbers to start at 0. The end frame is exclusive in both the video and the CSV.
+moves, to the first keyframe at or after it; `--exact-cut` for exact frames), supports `--rotate`,
+and rebases CSV frame numbers to start at 0. The end frame is exclusive in both the video and the CSV.
 
 ```bash
 python tools/recut_video_and_log.py video.MP4 cuts.txt
@@ -161,8 +165,9 @@ python tools/find_cut_video_issues.py /path/to/PROCESSED -s -f -viz -sv -tc
 ### `fix_timestamp_anomalies.py`
 
 🔵 **Songdo** — Reads the anomalies CSV from `find_cut_video_issues.py` and automatically
-re-cuts each affected video + log at the anomaly frame (renaming originals with `_original`).
-Delegates to `recut_video_and_log.py` and can re-run `geotrax batch` on the repaired clips.
+re-cuts each affected video + log at the anomaly frame (renaming originals with `_original`; a
+clip that already has such a backup is skipped). Delegates to `recut_video_and_log.py`, then
+re-runs `geotrax batch` on the repaired clips. Preview it with `--debug`.
 
 ```bash
 python tools/fix_timestamp_anomalies.py flight_log_anomalies.csv \
@@ -205,7 +210,8 @@ python tools/sample_frames.py /path/to/PROCESSED /path/to/frames --srt-filter re
 
 🟢 **General** — Runs the configured YOLO model over a directory of images and writes YOLO-format
 labels. Optionally saves box visualizations (`--save-viz`) and masked images (`--save-masked`).
-Detection parameters (`--conf`, `--iou`, `--imgsz`, `--augment`, per-class conf) override config.
+Detection parameters (`--conf`, `--iou`, `--imgsz`, `--augment`, per-class conf) override config,
+which is a pipeline config or a flat Ultralytics YAML (`-c`).
 
 ```bash
 python tools/annotate_frames.py path/to/images/ --save-viz --conf 0.2 --augment
@@ -323,7 +329,8 @@ Evaluate and compare pipeline components during model development and tuning.
 ### `compare_tracking.py`
 
 🟢 **General** — Compares tracker performance using trajectory-length distributions and pairwise
-KL divergence. Expects a `results_<tracker>/` subdirectory per tracker alongside each video.
+KL divergence. Expects a `results_<tracker>/` subdirectory per tracker alongside the videos, whose
+names must not start with `P`.
 Defaults to all seven supported trackers; restrict with `--trackers`.
 
 ```bash
@@ -407,8 +414,9 @@ Validate and debug the aggregated output of the full pipeline.
 
 🔵 **Songdo** — Scans an aggregated CSV dataset for vehicles exceeding speed
 (`--speed-threshold`, default 130 km/h) or acceleration (`--acceleration-threshold`, default
-12 m/s²) limits, reporting the source video for each violation. Assumes the `DATASET/` →
-`PROCESSED/` layout from the aggregation workflow.
+12 m/s²) limits, reporting the source video for each violation. The source videos are
+looked up in the `PROCESSED/` folder next to `DATASET/`; for a file outside `DATASET/` they are left
+empty.
 
 ```bash
 python tools/check_dataset.py data.csv

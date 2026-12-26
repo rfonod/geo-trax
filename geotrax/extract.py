@@ -182,11 +182,26 @@ class ExtractionError(RuntimeError):
 def detect_track_stabilize(args: argparse.Namespace, logger: logging.Logger) -> None:
     """
     Process video based on provided arguments.
+
+    Raises ExtractionError, before the model is loaded, for a frame range that ends before it starts
+    and for output postfixes that give the tracks and the stabilization transforms the same file.
     """
     # load_config_all() has already reconciled the CLI flags with the config in both directions
     # (see sync_args_with_config), so args and config agree and either can be read from here on.
     config = load_config_all(args, logger)
+    if args.cut_frame_right is not None and args.cut_frame_right < (args.cut_frame_left or 0):
+        raise ExtractionError(
+            f"The frame range is empty: cut_frame_right={args.cut_frame_right} lies before "
+            f"cut_frame_left={args.cut_frame_left}."
+        )
     out_cfg = config['main'].get('output', {})
+    extraction = config['main']['extraction']
+    tracks_path, transforms_path = (build_result_path(args.source, kind, out_cfg) for kind in ('processed', 'video_transformations'))
+    if extraction['stabilize'] and extraction['save_stab'] and tracks_path == transforms_path:
+        raise ExtractionError(
+            f"The tracks and the stabilization transforms would both be written to '{tracks_path}': set different values "
+            f"for cfg -> output -> tracks_postfix and stab_transform_postfix."
+        )
     class_conf = resolve_class_conf(config['ultralytics'], config['main']['extraction'], logger)
     resolve_detection_device(config['ultralytics'], logger)
     model = load_detector(config['ultralytics'], logger)
@@ -213,6 +228,14 @@ def track_with_model(
 
     Ultralytics only sees single frames here, not the video, so the video's frame rate is handed to
     it through an ``on_predict_start`` callback, for trackers that work in seconds.
+
+    Raises ExtractionError when no frame was processed (an undecodable video, or a ``cut_frame_left``
+    past its end), since the run metadata would otherwise record a video without vehicles, which
+    ``batch`` takes for finished work. A video that stops decoding over a second before its stated
+    end is reported with a warning and keeps the tracks up to there.
+
+    The boxes are stabilized with ``transform_boxes`` rather than ``transform_cur_boxes``, which gives
+    the same result but returns None when ``stabilo.mask_use`` is off.
     """
     reader, pbar = initialize_streams(config['main'], config['ultralytics']['imgsz'], logger)
     stabilizer = Stabilizer(**config['stabilo'])
@@ -234,6 +257,7 @@ def track_with_model(
     def detect_frame(frame: np.ndarray) -> tuple[Boxes, dict]:
         return detect_frame_ultralytics(model, frame, track_cfg)
 
+    frame_count, frame_rate = reader.get(cv2.CAP_PROP_FRAME_COUNT), reader.get(cv2.CAP_PROP_FPS)
     frame_num, yolo_time, stab_time = 0, [], []
     frame_arr, track_id, bbox, bbox_stab, class_id, conf, transforms = [], [], [], [], [], [], []
 
@@ -274,13 +298,18 @@ def track_with_model(
                     else:
                         stabilizer.stabilize(frame, bbox[-1] if len(boxes) > 0 else None)
                         if len(boxes) > 0:
-                            bbox_stab.append(stabilizer.transform_cur_boxes())
+                            bbox_stab.append(stabilizer.transform_boxes(bbox[-1], stabilizer.get_cur_trans_matrix()))
                         transf_matrix = stabilizer.get_cur_trans_matrix()
                         if transf_matrix is not None:
                             transf_matrix = to_homography(transf_matrix).flatten().reshape(1, -1)
                             transforms.append(np.hstack((np.array([[frame_num]]), transf_matrix)))
                     stab_time.append(1000 * (time.time() - start_time))
             else:
+                if frame_count - frame_num > max(frame_rate, 1):
+                    logger.warning(
+                        f"Only {frame_num} of the {frame_count:.0f} frames that '{config['main']['args'].source}' states "
+                        "could be read; the video may be damaged. The results end there."
+                    )
                 break
 
             update_progress_bar(pbar, class_freq, speed, stab_time, config['main'])
@@ -303,6 +332,11 @@ def track_with_model(
         pbar.set_postfix_str('done')
         pbar.close()
 
+    if not yolo_time:
+        raise ExtractionError(
+            f"No frame of '{config['main']['args'].source}' was processed: {frame_num} frame(s) could be read, starting "
+            f"from cut_frame_left={config['main']['args'].cut_frame_left}."
+        )
     tracks, transforms = aggregate_results(frame_arr, track_id, bbox, bbox_stab, class_id, conf, transforms, logger)
     return tracks, transforms
 
@@ -526,7 +560,7 @@ def update_progress_bar(pbar: tqdm, class_freq: dict, speed: dict, stab_time: li
     Update the progress bar with additional information.
     """
     if config['args'].verbose:
-        postfix_txt = {config['class_names'][c][:5]: class_freq[c] for c in class_freq}
+        postfix_txt = {config['class_names'].get(c, str(c))[:5]: class_freq[c] for c in class_freq}
         postfix_txt['pre-proc'] = f'{speed["preprocess"]:.1f}ms'
         postfix_txt['infer'] = f'{speed["inference"]:.1f}ms'
         postfix_txt['post-proc'] = f'{speed["postprocess"]:.1f}ms'
@@ -783,7 +817,9 @@ def save_results(tracks: np.ndarray, transforms: np.ndarray, config: dict, logge
     run does not write (stabilization or save_stab off) is removed, since visualize would otherwise
     warp the new tracks with the old matrices. With no tracks, no tracks file is left at all; the
     metadata then records zero vehicles, which is how later stages and re-runs tell a video in which
-    nothing was detected from one that was never extracted (see file_utils.no_vehicles_detected).
+    nothing was detected from one that was never extracted (see file_utils.no_vehicles_detected). The
+    georeferenced results of an earlier run are removed with them: georeferencing will not replace them
+    for such a video, and plots and aggregated datasets would go on using their vehicles.
     """
     source = config['main']['args'].source
     save_dir = increment_path(get_output_dir(source, out_cfg), exist_ok=True, mkdir=True)
@@ -823,6 +859,11 @@ def save_results(tracks: np.ndarray, transforms: np.ndarray, config: dict, logge
 
     if tracks.size == 0:
         logger.warning(f"No tracks to save for '{source}'; no tracking results file was written.")
+        for result_type in ('georeferenced', 'geo_transformations'):
+            outdated, outdated_file = check_if_results_exist(source, result_type, output_cfg=out_cfg)
+            if outdated:
+                outdated_file.unlink()
+                logger.warning(f"Removed '{outdated_file.name}' left by an earlier run: this run found no vehicles.")
         return
     try:
         with atomic_output(tracks_txt_file) as tmp_file:

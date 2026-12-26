@@ -51,12 +51,14 @@ Output:
 Notes:
   - A .csv qualifies when its header has Vehicle_ID plus the coordinate columns of the chosen CRS, so
     drone flight logs and other CSVs in a scanned folder are skipped.
-  - Lines are ordered by Frame_Number (per-video CSVs) or Local_Time (aggregated datasets). Vehicles
-    with fewer than two valid points cannot form a line and are skipped with a count.
+  - Lines are ordered by Frame_Number (per-video CSVs) or Local_Time (aggregated datasets), also across
+    midnight. Vehicles with fewer than two valid points cannot form a line and are skipped with a count.
   - Line attributes: Vehicle_ID, Vehicle_Class, Drone_ID (aggregated datasets), Num_Points,
     Start_Time/End_Time, Start_Frame/End_Frame (per-video CSVs), Mean_Speed/Max_Speed [km/h], and the
     median Vehicle_Length/Vehicle_Width [m].
   - Rows without valid coordinates are dropped with a warning.
+  - A CSV does not name the CRS of its Local_X/Local_Y, so '--crs local' needs the target_crs it was
+    georeferenced with; a warning is shown when they do not match its Latitude/Longitude.
   - GeoJSON (RFC 7946) expects WGS84; '--crs local' with '--format geojson' is written but warned about.
     Use GeoPackage for large datasets: GeoJSON is text and grows quickly in points mode.
 """
@@ -69,6 +71,7 @@ from pathlib import Path
 import geopandas as gpd
 import numpy as np
 import pandas as pd
+import pyproj
 import shapely
 
 from geotrax.utils.cli_utils import add_common_args, finalize_cli_args
@@ -81,6 +84,8 @@ FORMATS = {'gpkg': ('GPKG', '.gpkg'), 'geojson': ('GeoJSON', '.geojson')}
 COORDINATE_COLUMNS = {'wgs84': ('Longitude', 'Latitude'), 'local': ('Local_X', 'Local_Y')}
 WGS84 = 'EPSG:4326'
 UNDEFINED_TIMESTAMP = '0000-00-00 00:00:00.000'
+# Distance (degrees) between a row's Local_X/Local_Y and its Latitude/Longitude above which the CRS is wrong.
+CRS_MISMATCH_TOLERANCE = 0.01
 
 
 def is_trajectory_csv(path: Path, crs_mode: str) -> bool:
@@ -146,6 +151,24 @@ def time_order_column(df: pd.DataFrame) -> str | None:
     return next((c for c in ('Frame_Number', 'Local_Time', 'Timestamp') if c in df.columns), None)
 
 
+def sort_into_tracks(df: pd.DataFrame) -> pd.DataFrame:
+    """Sort the rows by vehicle, and those of each vehicle by :func:`time_order_column`.
+
+    A Local_Time has no date, so where a vehicle has rows of both the last and the first hour of the
+    day, the latter are taken to be past midnight. With Timestamps of which some are the placeholder of
+    a frame missing from the flight log, the rows keep the order of the file, which is that of the frames.
+    """
+    order_col = time_order_column(df)
+    if order_col is None or (order_col == 'Timestamp' and (df[order_col].astype(str) == UNDEFINED_TIMESTAMP).any()):
+        return df.sort_values('Vehicle_ID', kind='stable')
+    if order_col == 'Local_Time':
+        hour = df[order_col].astype(str).str[:2]
+        crosses_midnight = df['Vehicle_ID'].isin(df.loc[hour == '23', 'Vehicle_ID'])
+        df = df.assign(Next_Day=(hour == '00') & crosses_midnight)
+        return df.sort_values(['Vehicle_ID', 'Next_Day', order_col], kind='stable').drop(columns='Next_Day')
+    return df.sort_values(['Vehicle_ID', order_col], kind='stable')
+
+
 def build_points(df: pd.DataFrame, crs_mode: str, crs: str) -> gpd.GeoDataFrame:
     """Build one Point per trajectory row, keeping every CSV column as an attribute."""
     x_col, y_col = COORDINATE_COLUMNS[crs_mode]
@@ -156,15 +179,14 @@ def build_points(df: pd.DataFrame, crs_mode: str, crs: str) -> gpd.GeoDataFrame:
 def build_lines(df: pd.DataFrame, crs_mode: str, crs: str, source: Path, logger: logging.Logger) -> gpd.GeoDataFrame:
     """Build one LineString per vehicle, with per-vehicle summary attributes.
 
-    Points are ordered by :func:`time_order_column` within each vehicle, and the vertices are
+    Points are ordered by :func:`sort_into_tracks` within each vehicle, and the vertices are
     assembled in one vectorized ``shapely.linestrings`` call rather than per vehicle. The
     '0000-00-00 00:00:00.000' timestamp that georeferencing writes for frames missing from the
     flight log is treated as unknown for Start_Time/End_Time. Speed statistics ignore the empty
     speeds of the first points of a track.
     """
     x_col, y_col = COORDINATE_COLUMNS[crs_mode]
-    order_col = time_order_column(df)
-    df = df.sort_values(['Vehicle_ID', order_col] if order_col else ['Vehicle_ID'], kind='stable')
+    df = sort_into_tracks(df)
 
     counts = df.groupby('Vehicle_ID', sort=False).size()
     short = counts.index[counts < 2]
@@ -242,13 +264,40 @@ def resolve_crs(crs_mode: str, config: dict, logger: logging.Logger) -> str:
     if not target_crs:
         logger.critical("'--crs local' needs cfg -> georef -> transformation -> target_crs, which is not set.")
         sys.exit(1)
+    try:
+        pyproj.CRS.from_user_input(target_crs)
+    except pyproj.exceptions.CRSError as e:
+        logger.critical(f"Invalid cfg -> georef -> transformation -> target_crs '{target_crs}': {e}")
+        sys.exit(1)
     return target_crs
+
+
+def check_local_crs(df: pd.DataFrame, crs: str, source: Path, logger: logging.Logger) -> None:
+    """Warn when Local_X/Local_Y are not in *crs*, by comparing one row with its Latitude/Longitude.
+
+    The CSV does not name the CRS of its local coordinates, so exporting it with another target_crs than
+    it was georeferenced with would place the trajectories somewhere else.
+    """
+    columns = ['Local_X', 'Local_Y', 'Longitude', 'Latitude']
+    if not set(columns) <= set(df.columns):
+        return
+    rows = df[columns].apply(pd.to_numeric, errors='coerce').dropna()
+    if rows.empty:
+        return
+    x, y, longitude, latitude = rows.iloc[0]
+    found = pyproj.Transformer.from_crs(crs, WGS84, always_xy=True).transform(x, y)
+    if not np.allclose(found, (longitude, latitude), rtol=0, atol=CRS_MISMATCH_TOLERANCE):
+        logger.warning(
+            f"Local_X/Local_Y of '{source}' do not seem to be in {crs}: they do not match its Latitude/Longitude, so the "
+            f"layer will lie in the wrong place. Export with the target_crs that the file was georeferenced with "
+            f"(--set target_crs=<crs>), or with '--crs wgs84'."
+        )
 
 
 def export_file(csv_file: Path, crs: str, args: argparse.Namespace, logger: logging.Logger) -> str:
     """Export one trajectory CSV and return its outcome: 'written', 'skipped' (nothing to export), or 'failed'."""
     try:
-        df = pd.read_csv(csv_file, low_memory=False)
+        df = pd.read_csv(csv_file, low_memory=False, dtype={'Road_Section': str})
     except (OSError, ValueError, pd.errors.ParserError) as e:
         logger.error(f"Could not read '{csv_file}': {e}")
         return 'failed'
@@ -257,10 +306,16 @@ def export_file(csv_file: Path, crs: str, args: argparse.Namespace, logger: logg
         logger.warning(f"Skipped '{csv_file}': no rows with valid coordinates.")
         return 'skipped'
 
-    if args.geometry == 'lines':
-        gdf = build_lines(df, args.crs, crs, csv_file, logger)
-    else:
-        gdf = build_points(df, args.crs, crs)
+    try:
+        if args.crs == 'local':
+            check_local_crs(df, crs, csv_file, logger)
+        if args.geometry == 'lines':
+            gdf = build_lines(df, args.crs, crs, csv_file, logger)
+        else:
+            gdf = build_points(df, args.crs, crs)
+    except Exception as e:
+        logger.error(f"Could not turn '{csv_file}' into a layer: {e}")
+        return 'failed'
     if gdf.empty:
         logger.warning(f"Skipped '{csv_file}': no vehicle has 2 or more valid points to form a line.")
         return 'skipped'
@@ -278,9 +333,9 @@ def export_file(csv_file: Path, crs: str, args: argparse.Namespace, logger: logg
 def export_trajectories(args: argparse.Namespace, logger: logging.Logger) -> None:
     """Export every trajectory CSV that *args.input* resolves to.
 
-    Exits 1 when any file failed to be read or written, after attempting all of them, so a scripted
-    run notices; a file with nothing to export (no valid coordinates, no line-forming vehicle) is
-    skipped with a warning and does not count as a failure.
+    Exits 1 when any file failed to be read, converted or written, after attempting all of them, so a
+    scripted run notices; a file with nothing to export (no valid coordinates, no line-forming vehicle)
+    is skipped with a warning and does not count as a failure.
     """
     config = load_config(args.cfg, logger, args)
     crs = resolve_crs(args.crs, config, logger)

@@ -113,7 +113,7 @@ The offset grew from class to class at every location, but its size varied: at 2
 The reports go to `results/` next to the registrations (`--output-folder` changes it):
 
 - `<location>_accuracy.png`: the map.
-- `registration_accuracy.csv`: one row per location, with the inliers and the share of them on the road, their RMS residual in meters, `k1` and `k2`, the two shares of the [coverage check](#coverage-check), the share of the road per distance class, the largest distance, and which fit was used. The RMS residual tells how closely the inliers fit, not how large the error is away from them.
+- `registration_accuracy.csv`: one row per location, with the inliers and the share of them on the road, their RMS residual in meters, `k1` and `k2`, the two shares of the [coverage check](#coverage-check), the share of the road per distance class, the largest distance, and which fit was used. The RMS residual tells how closely the inliers fit, not how large the error is away from them. The table holds the locations of the latest run only, so a run for a single location replaces the table of all of them; give it another `--output-folder` to keep both.
 
 A location is warned about when more than [`warn_far_share`](../reference/config/georef.md#georef.coverage.warn_far_share) of its road is farther than [`max_distance_m`](../reference/config/georef.md#georef.coverage.max_distance_m) from any inlier. The remedies are those of the coverage check.
 

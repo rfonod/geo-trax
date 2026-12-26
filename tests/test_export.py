@@ -4,6 +4,7 @@
 """Tests for the GIS export subcommand (export.py)."""
 
 import logging
+from pathlib import Path
 
 import geopandas as gpd
 import numpy as np
@@ -182,3 +183,58 @@ def test_single_point_vehicles_only_is_skipped_not_failed(tmp_path):
     _per_video_df().query('Vehicle_ID == 3').to_csv(csv, index=False)
     _run([csv])
     assert not (tmp_path / 'video_lines.gpkg').exists()
+
+
+def _line(df, vehicle_id=10):
+    gdf = build_lines(df, 'wgs84', 'EPSG:4326', Path('x.csv'), logger).set_index('Vehicle_ID')
+    return [x for x, _ in gdf.loc[vehicle_id, 'geometry'].coords], gdf.loc[vehicle_id]
+
+
+def test_a_dataset_line_across_midnight_does_not_double_back():
+    """Datasets hold the time of day only; earlier versions also sorted their rows by it, as here."""
+    df = _aggregated_df().iloc[[0, 0, 0, 2, 3]].reset_index(drop=True)
+    df['Local_Time'] = ['00:00:00.000', '00:00:00.100', '23:59:59.900', '00:00:05.000', '00:00:06.000']
+    df['Longitude'] = [2.0, 3.0, 1.0, 5.0, 6.0]
+    longitudes, row = _line(df)
+    assert longitudes == [1.0, 2.0, 3.0]
+    assert (row['Start_Time'], row['End_Time']) == ('23:59:59.900', '00:00:00.100')
+    assert _line(df, 11)[0] == [5.0, 6.0]
+
+
+def test_rows_with_an_unknown_time_keep_their_place_in_the_line():
+    df = _per_video_df().iloc[[1, 0, 3]].drop(columns='Frame_Number').reset_index(drop=True)
+    df['Longitude'] = [1.0, 2.0, 3.0]
+    longitudes, row = _line(df, 1)
+    assert longitudes == [1.0, 2.0, 3.0]
+    assert row['Start_Time'] == '2022-10-07 17:52:13.533'
+
+
+@pytest.mark.parametrize('crs, warned', [('epsg:32652', False), ('epsg:5186', True)])
+def test_local_coordinates_of_another_crs_are_reported(tmp_path, caplog, crs, warned):
+    df = _per_video_df().iloc[[1, 3]]
+    points = gpd.GeoSeries(gpd.points_from_xy(df['Longitude'], df['Latitude']), crs='EPSG:4326').to_crs('epsg:32652')
+    df = df.assign(Local_X=points.x.to_numpy().round(2), Local_Y=points.y.to_numpy().round(2))
+    df.to_csv(tmp_path / 'video.csv', index=False)
+    _run([tmp_path / 'video.csv', '--crs', 'local', '--set', f'target_crs={crs}'])
+    assert (tmp_path / 'video_lines_local.gpkg').exists()
+    assert ('do not seem to be in' in caplog.text) is warned
+
+
+def test_an_invalid_target_crs_exits_with_a_message(tmp_path, caplog):
+    _per_video_df().to_csv(tmp_path / 'video.csv', index=False)
+    with pytest.raises(SystemExit) as exc:
+        _run([tmp_path / 'video.csv', '--crs', 'local', '--set', 'target_crs=epsg:99999'])
+    assert exc.value.code == 1
+    assert 'epsg:99999' in caplog.text
+
+
+def test_a_file_that_cannot_become_a_layer_does_not_stop_the_others(tmp_path, caplog):
+    broken = _per_video_df()
+    broken['Vehicle_ID'] = [1, 1, 1, 2, 2, None]
+    broken.to_csv(tmp_path / 'a.csv', index=False)
+    _per_video_df().to_csv(tmp_path / 'b.csv', index=False)
+    with pytest.raises(SystemExit) as exc:
+        _run([tmp_path])
+    assert exc.value.code == 1
+    assert "a.csv'" in caplog.text
+    assert [p.name for p in tmp_path.glob('*.gpkg')] == ['b_lines.gpkg']

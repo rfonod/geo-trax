@@ -24,7 +24,6 @@ from geotrax.accuracy import (
     scale_bar_length,
 )
 from geotrax.georeference import compute_file_hash, compute_hash, ortho2local, write_registration_cache
-from geotrax.utils.logging_utils import setup_logger
 from geotrax.utils.registration import PlanarModel, Registration
 
 ORTHO_PARAMS = (126.63, 37.4, 1.13e-6, -9.0e-7, 0.0, 0.0)
@@ -90,7 +89,7 @@ def _spread(step=50):
 
 def _run(*argv):
     args = parse_cli_args([str(a) for a in argv])
-    report_accuracy(args, setup_logger('test_accuracy_cli', False, None))
+    report_accuracy(args, logger)
 
 
 def _table(folder):
@@ -228,3 +227,41 @@ def test_frame_outline_follows_the_lens_distortion():
 @pytest.mark.parametrize('width_m, length', [(213, 50), (45, 10), (3, 1)])
 def test_scale_bar_is_a_round_length_below_a_quarter_of_the_map(width_m, length):
     assert scale_bar_length(width_m) == length
+
+
+def test_an_unreadable_file_of_one_location_does_not_stop_the_others(tmp_path, caplog):
+    _write_location(tmp_path, 'A', _spread())
+    _write_location(tmp_path, 'B', _spread())
+    (tmp_path / 'segmentations' / 'A.csv').write_text('')
+    with pytest.raises(SystemExit) as exc:
+        _run(tmp_path)
+    assert exc.value.code == 1
+    assert list(_table(tmp_path / 'master_frames' / 'results').index) == ['B']
+
+
+def test_a_linked_master_frames_folder_uses_the_orthophotos_next_to_the_link(tmp_path):
+    _write_location(tmp_path / 'shared', 'A', _spread())
+    project = tmp_path / 'ORTHOPHOTOS'
+    project.mkdir()
+    for path in list((tmp_path / 'shared').iterdir()):
+        if path.name != 'master_frames':
+            path.rename(project / path.name)
+    (project / 'master_frames').symlink_to(tmp_path / 'shared' / 'master_frames', target_is_directory=True)
+    _run(project)
+    assert list(_table(project / 'master_frames' / 'results').index) == ['A']
+
+
+def test_a_link_from_elsewhere_still_finds_the_orthophotos_of_its_target(tmp_path):
+    _write_location(tmp_path / 'ORTHOPHOTOS', 'A', _spread())
+    (tmp_path / 'work').mkdir()
+    link = tmp_path / 'work' / 'frames'
+    link.symlink_to(tmp_path / 'ORTHOPHOTOS' / 'master_frames', target_is_directory=True)
+    _run(link)
+    assert list(_table(link / 'results').index) == ['A']
+
+
+def test_macos_sidecar_files_are_no_registrations(tmp_path):
+    cache = _write_location(tmp_path, 'A', _spread())
+    cache.with_name(f'._{cache.name}').write_bytes(b'\x00\x05\x16\x07')
+    _run(tmp_path)
+    assert list(_table(cache.parent / 'results').index) == ['A']

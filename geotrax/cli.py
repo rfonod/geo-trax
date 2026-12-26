@@ -86,7 +86,10 @@ def build_usage() -> str:
 
 
 def main() -> None:
-    """Entry point for the 'geotrax' console command."""
+    """Entry point for the 'geotrax' console command.
+
+    Ctrl+C, or 'q' in the visualization window, ends any command with status 130 and no traceback.
+    """
     argv = sys.argv[1:]
 
     if not argv or argv[0] in ('-h', '--help'):
@@ -103,7 +106,11 @@ def main() -> None:
 
     module = importlib.import_module(COMMANDS[command][0])
     sys.argv = [f'geotrax {command}'] + argv[1:]
-    module.main()
+    try:
+        module.main()
+    except KeyboardInterrupt:
+        print(f'\ngeotrax {command}: interrupted', file=sys.stderr)
+        sys.exit(130)
 
 
 if __name__ == '__main__':

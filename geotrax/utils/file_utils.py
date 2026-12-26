@@ -8,6 +8,7 @@ import logging
 import os
 import subprocess
 import sys
+import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -17,7 +18,7 @@ import cv2
 import numpy as np
 import yaml
 
-from geotrax.utils.constants import MACOS, WINDOWS
+from geotrax.utils.constants import MACOS, VIDEO_FORMATS, WINDOWS
 
 DEFAULT_OUTPUT = {
     'folder': 'results',
@@ -182,7 +183,7 @@ def _read_run_metadata(source: Path, output_cfg: dict | None) -> dict:
 
 
 @contextmanager
-def atomic_output(path: Path, keep_suffix: bool = False) -> Iterator[Path]:
+def atomic_output(path: Path, keep_suffix: bool = False, shared: bool = False) -> Iterator[Path]:
     """Write a file atomically: yield a temporary path that replaces `path` only if the block completes.
 
     `batch` treats any existing result as complete, so an interrupted write (Ctrl+C, a SLURM kill, a
@@ -194,6 +195,9 @@ def atomic_output(path: Path, keep_suffix: bool = False) -> Iterator[Path]:
         keep_suffix: Name the temporary file `.name.tmp.ext` instead of `.name.ext.tmp`, for writers
             such as GDAL that check the extension. The default suffix keeps the file out of every
             `*.csv`/`*.txt` result scan; use `keep_suffix=True` only for formats no scan globs.
+        shared: Add a random part to the temporary name. Set it for a file that several processes may
+            write at the same time, such as the registration cache of a location; they would otherwise
+            mix their output in one temporary file. The last one to finish wins.
 
     Yields:
         The temporary path to write to, in the same directory as `path`.
@@ -204,12 +208,28 @@ def atomic_output(path: Path, keep_suffix: bool = False) -> Iterator[Path]:
             df.to_csv(tmp, index=False)
         ```
     """
-    tmp_path = path.with_name(f'.{path.stem}.tmp{path.suffix}' if keep_suffix else f'.{path.name}.tmp')
+    token = f'.{uuid.uuid4().hex[:8]}' if shared else ''
+    tmp_path = path.with_name(f'.{path.stem}{token}.tmp{path.suffix}' if keep_suffix else f'.{path.name}{token}.tmp')
     try:
         yield tmp_path
         os.replace(tmp_path, path)
     finally:
         tmp_path.unlink(missing_ok=True)
+
+
+def is_sidecar_file(path: Path) -> bool:
+    """Tell whether a file is one of the `._<name>` companions that macOS writes.
+
+    On drives without native support for extended attributes (exFAT, FAT, SMB), macOS stores them in
+    such a file next to the real one, with the same extension. Directory scans leave them out.
+
+    Args:
+        path: Any file path.
+
+    Returns:
+        Whether its name starts with `._`.
+    """
+    return path.name.startswith('._')
 
 
 def detect_delimiter(filepath: Path, lines_to_check: int = 5) -> str:
@@ -306,11 +326,13 @@ def determine_location_id(source: Path, logger: logging.Logger = None) -> str:
 def get_ortho_folder(source: Path, ortho_folder: Path | None, logger: logging.Logger, critical: bool = True) -> Path:
     """Return the orthophoto folder for an input, given explicitly or found from the project layout.
 
-    Without an explicit folder, the nearest ancestor of `source` named `PROCESSED` or `DATASET` is
-    looked up, and its sibling `ORTHOPHOTOS` folder is used.
+    Without an explicit folder, the nearest folder named `PROCESSED` or `DATASET` that contains
+    `source`, or is `source` itself, is looked up, and its sibling `ORTHOPHOTOS` folder is used. A
+    relative `source` is completed with the working directory first, so the lookup also works from
+    inside the project folder.
 
     Args:
-        source: Input video or result file.
+        source: Input video, result file, or folder of either.
         ortho_folder: Explicit folder (`--ortho-folder`), or `None` to use the project layout.
         logger: Receives the outcome.
         critical: Exit on failure instead of returning `None`.
@@ -322,7 +344,8 @@ def get_ortho_folder(source: Path, ortho_folder: Path | None, logger: logging.Lo
         SystemExit: The folder cannot be found and `critical` is true.
     """
     if ortho_folder is None:
-        ortho_folder = source.parent
+        source_path = Path(os.path.abspath(source))
+        ortho_folder = source_path if source_path.is_dir() else source_path.parent
 
         while ortho_folder != ortho_folder.parent:
             if ortho_folder.name in ['PROCESSED', 'DATASET']:
@@ -334,7 +357,7 @@ def get_ortho_folder(source: Path, ortho_folder: Path | None, logger: logging.Lo
                 logger.critical(
                     f"Failed to find the orthophoto folder for source '{source}'. "
                     f"Please either provide a custom path using the --ortho-folder argument, "
-                    f"skip georeferencing with the --no-geo argument, "
+                    f"skip georeferencing with the --no-geo argument of 'geotrax batch', "
                     f"or ensure that the default folder structure is in place."
                 )
                 sys.exit(1)
@@ -342,7 +365,7 @@ def get_ortho_folder(source: Path, ortho_folder: Path | None, logger: logging.Lo
                 logger.info(
                     f"Failed to find the orthophoto folder for source '{source}'. "
                     f"Please either provide a custom path using the --ortho-folder argument, "
-                    f"skip georeferencing with the --no-geo argument, "
+                    f"skip georeferencing with the --no-geo argument of 'geotrax batch', "
                     f"or ensure that the default folder structure is in place."
                 )
                 return None
@@ -422,10 +445,101 @@ def check_if_results_exist(
         output_cfg: The `output` config section; `None` uses the defaults.
 
     Returns:
-        `(exists, path)`; `path` is `None` for an unknown `result_type`.
+        `(exists, path)`; `path` is `None` for an unknown `result_type`. The flight log of a video
+            whose output folder is its own folder does not count as its `'georeferenced'` result
+            (see [`result_is_flight_log`][geotrax.utils.file_utils.result_is_flight_log]).
     """
     result_path = build_result_path(file, result_type, output_cfg, viz_mode, ext)
-    return (result_path.exists() if result_path else False), result_path
+    exists = result_path.exists() if result_path else False
+    if exists and result_type == 'georeferenced' and result_is_flight_log(file, output_cfg):
+        exists = False
+    return exists, result_path
+
+
+def is_trajectory_csv(filepath: Path) -> bool:
+    """Tell a georeferenced or aggregated CSV from any other, such as a drone flight log.
+
+    Args:
+        filepath: CSV file, of which only the header is read.
+
+    Returns:
+        Whether the header has the columns `Vehicle_ID` and `Vehicle_Class`; `False` for a file that
+            cannot be read.
+    """
+    try:
+        with open(filepath, encoding='utf-8-sig', errors='replace') as f:
+            header = {column.strip().strip('"') for column in f.readline().split(',')}
+    except OSError:
+        return False
+    return {'Vehicle_ID', 'Vehicle_Class'} <= header
+
+
+def is_tracks_file(filepath: Path) -> bool:
+    """Tell a tracks file, as extraction writes it, from any other text file.
+
+    Args:
+        filepath: Text file, of which only the first line is read.
+
+    Returns:
+        Whether that line consists of at least 10 numbers, the columns of a tracks file without
+            stabilization; `False` for a file that is empty or cannot be read.
+    """
+    try:
+        with open(filepath, encoding='utf-8-sig', errors='replace') as f:
+            values = [float(value) for value in f.readline().replace(',', ' ').split()]
+    except (OSError, ValueError):
+        return False
+    return len(values) >= 10
+
+
+def find_flight_log(source: Path) -> Path | None:
+    """Return the flight log lying next to a video.
+
+    Args:
+        source: Input video.
+
+    Returns:
+        `<video>.csv`, else `<video>.CSV`, or `None` when there is neither. A trajectory CSV that
+            georeferencing wrote there, with the video's own folder as output folder, is not a log.
+    """
+    for suffix in ('.csv', '.CSV'):
+        filepath = source.with_suffix(suffix)
+        if filepath.exists() and not is_trajectory_csv(filepath):
+            return filepath
+    return None
+
+
+def result_is_flight_log(source: Path, output_cfg: dict | None = None) -> bool:
+    """Tell whether the file at a video's georeferenced result path is its flight log.
+
+    Both are named `<video>.csv` by default, so they are the same file when the output folder is the
+    video's own folder (`--output-folder .`) and `output.georeferenced_postfix` is empty.
+
+    Args:
+        source: Input video.
+        output_cfg: The `output` config section; `None` uses the defaults.
+
+    Returns:
+        Whether writing the georeferenced result would overwrite the flight log.
+    """
+    result_path = build_result_path(source, 'georeferenced', output_cfg)
+    flight_log = find_flight_log(source)
+    return flight_log is not None and result_path.exists() and os.path.samefile(result_path, flight_log)
+
+
+def companion_video(flight_log: Path) -> Path:
+    """Return the path of the video that a flight log lies next to.
+
+    Args:
+        flight_log: Flight log (`.csv`) of a clip.
+
+    Returns:
+        The file of the same name with the first of the suffixes `.MP4`, `.avi`, `.mkv`, `.mov` and
+            `.mp4`, in either case, that exists, else the name with `.MP4`.
+    """
+    suffixes = ['.MP4', *(s for suffix in sorted(VIDEO_FORMATS) for s in (suffix, suffix.upper()))]
+    candidates = [flight_log.with_suffix(suffix) for suffix in suffixes]
+    return next((path for path in candidates if path.exists()), candidates[0])
 
 
 def get_keyframe_times(video_path: Path) -> np.ndarray:
@@ -454,3 +568,34 @@ def get_keyframe_times(video_path: Path) -> np.ndarray:
         if len(fields) >= 2 and 'K' in fields[1] and fields[0] not in ('', 'N/A'):
             times.append(float(fields[0]))
     return np.array(times)
+
+
+def set_video_rotation(video_path: Path, degrees: int, logger: logging.Logger) -> bool:
+    """Mark a video to be shown rotated, without re-encoding it.
+
+    ffmpeg's `-display_rotation` writes the rotation into the file. Versions without that option
+    fail on it and are given the older `rotate` metadata tag instead, which current versions ignore.
+
+    Args:
+        video_path: Video file, replaced in place; `ffmpeg` must be on the `PATH`.
+        degrees: Counter-clockwise rotation in degrees.
+        logger: Receives the outcome.
+
+    Returns:
+        Whether the file was rewritten. On failure the video is left as it was.
+    """
+    source = video_path.with_name(f'{video_path.stem}_temp{video_path.suffix}')
+    video_path.rename(source)
+    copy_streams = ['-c', 'copy', '-map_metadata', '0']
+    for options in (
+        ['-display_rotation', str(degrees), '-i', str(source), *copy_streams],
+        ['-i', str(source), *copy_streams, '-metadata:s:v', f'rotate={degrees}'],
+    ):
+        if subprocess.run(['ffmpeg', '-v', 'quiet', '-y', *options, str(video_path)]).returncode == 0:
+            source.unlink()
+            logger.info(f"Marked '{video_path}' as rotated by {degrees} degrees counter-clockwise.")
+            return True
+        video_path.unlink(missing_ok=True)
+    source.rename(video_path)
+    logger.error(f"ffmpeg could not set the rotation of '{video_path}'; the video is left unrotated.")
+    return False

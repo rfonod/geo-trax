@@ -88,14 +88,14 @@ geotrax config show default                                            # every t
 Each tracker has its own parameter block in [`tracker`](../reference/config/tracker.md), and only the active one is used, so a parameter must be set in the block of the tracker you run. Things to know when tuning:
 
 - **`track_buffer`** is how many frames a lost track survives (`max_age`, in seconds, for the Ultralytics Tracker). It also caps `--interpolate`: longer gaps are left unfilled.
-- **ReID** (`with_reid: true`) adds an appearance model for re-identifying vehicles after occlusions, at a compute cost. With `model: auto` it uses features derived from the detector where they are available. The Ultralytics Tracker always takes them from the detector, at almost no cost, and has them on by default.
+- **ReID** (`with_reid: true`) adds an appearance model for re-identifying vehicles after occlusions, at a compute cost. With `model: auto` it uses features derived from the detector where they are available. The Ultralytics Tracker always takes them from the detector and adds the vehicle's color, at almost no cost, and has both on by default.
 - **GMC** with `gmc_method: sparseOptFlow` (BoT-SORT and TrackTrack), and always with the Ultralytics Tracker, needs OpenCV's `video` module. Stock OpenCV wheels have it; for a custom CUDA build of OpenCV, see [GPU acceleration](gpu.md#1-build-opencv-with-cuda).
 - **Tiled inference** (`--tile`) works with every tracker and ReID setting, since the windows are merged before the tracker sees the detections; see [Tiled inference](tiling.md).
 - **Short tracks** are dropped after tracking by [`extraction.min_track_length`](../reference/config/extraction.md#extraction.min_track_length).
 
 ### Ultralytics Tracker
 
-[Ultralytics Tracker](https://docs.ultralytics.com/modes/track/#ultralytics-tracker) (`ultralytics-tracker`) combines a motion model with appearance features read from the detector itself. It measures time in seconds rather than frames, using the video's frame rate, so its settings do not depend on the frame rate.
+[Ultralytics Tracker](https://docs.ultralytics.com/modes/track/#ultralytics-tracker) (`ultralytics-tracker`) combines a motion model with appearance: features read from the detector itself and the vehicle's color. It measures time in seconds rather than frames, using the video's frame rate, so its settings do not depend on the frame rate.
 
 ```bash
 geotrax extract video.mp4 --set tracker.active=ultralytics-tracker
@@ -105,21 +105,21 @@ We compared it with BoT-SORT, both with their default settings and on the same d
 
 | | BoT-SORT | Ultralytics Tracker |
 |---|---|---|
-| Tracks of at least 3 frames | 1,415 | 1,351 |
-| Clear tracks¹ of the other tracker that it splits into several | 2 of 1,250 | 1 of 1,256 |
-| Time per frame (sample clip, Apple M5 Pro) | 17 ms | 2 ms |
+| Tracks of at least 3 frames | 1,415 | 1,340 |
+| Clear tracks¹ of the other tracker that it splits into several | 5 of 1,249 | 0 of 1,256 |
+| Time per frame (sample clip, Apple M5 Pro) | 15 ms | 2 ms |
 
 ¹ At least 60 frames long, with a median confidence of at least 0.6.
 
 There is no ground truth behind these numbers: they show where the two trackers disagree, not which one is right. On clear vehicles they agree almost completely. The difference lies in the faint ones:
 
-- **Fewer faint vehicles by default.** Of the 57 BoT-SORT tracks with a median confidence below 0.6 (at least 30 frames long), it left out 11. Six of them were standing vehicles: a car half under a roof, a truck under a tree and a parked motorcycle. The other five were false detections, such as a dark stairwell taken for a car. With `new_track_thresh` at 0.25 it left out none of the 57 and still split only one clear track:
+- **Fewer faint vehicles by default.** Of the 57 BoT-SORT tracks with a median confidence below 0.6 (at least 30 frames long), it left out 11. Six of them were standing vehicles: a car half under a roof, a truck under a tree and a parked motorcycle. The other five were false detections, such as a dark stairwell taken for a car. With `new_track_thresh` at 0.25 it left out none of the 57 and split only one clear track:
 
     ```bash
     geotrax extract video.mp4 --set tracker.active=ultralytics-tracker --set ultralytics-tracker.new_track_thresh=0.25
     ```
 
-- **Keep [`ultralytics.agnostic_nms`](../reference/config/ultralytics.md#ultralytics.agnostic_nms) on**, as shipped. Without it, one vehicle can be detected as two classes at once, and the tracker then split 19 of the 1,256 clear tracks instead of one.
+- **Keep [`ultralytics.agnostic_nms`](../reference/config/ultralytics.md#ultralytics.agnostic_nms) on**, as shipped. Without it, one vehicle can be detected as two classes at once, and the tracker then split 18 of the 1,256 clear tracks instead of none.
 - **Weak detections.** This tracker also receives detections below `--conf`, which support existing tracks but never start or report one. Setting [`class_conf`](#confidence-thresholds) removes them, which made almost no difference in the comparison.
 
 ### Comparing trackers

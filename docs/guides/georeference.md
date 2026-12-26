@@ -94,7 +94,7 @@ The [measurements](accuracy.md#expected-accuracy) against the orthophoto and aga
 
 ## Outputs
 
-Written to the same output folder as the tracks (default `results/`).
+Written to the same output folder as the tracks (default `results/`). The trajectory CSV has the name of the video's flight log, so with the video's own folder as output folder (`--output-folder .`) the command stops instead of overwriting the log; set [`output.georeferenced_postfix`](../reference/config/output.md#output.georeferenced_postfix) (e.g. `--set georeferenced_postfix=_geo`) to keep both there.
 
 ### Trajectories: `video_file.csv`
 

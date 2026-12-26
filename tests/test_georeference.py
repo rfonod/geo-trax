@@ -8,6 +8,7 @@ import logging
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import cv2
 import numpy as np
 import pandas as pd
 import pytest
@@ -17,8 +18,10 @@ from geotrax.georeference import (
     add_georeferencing_args,
     apply_filter,
     apply_homography,
+    assign_road_section_lane,
     calculate_visibility,
     check_crs,
+    check_lane_numbers,
     compute_acceleration,
     compute_hash,
     compute_registration,
@@ -27,11 +30,21 @@ from geotrax.georeference import (
     compute_speed,
     create_and_format_georeferenced_df,
     create_polygon,
+    georeference,
+    get_geo_params_source,
+    get_master_frame,
+    get_ortho_parameters,
+    get_orthophoto,
+    get_road_section_lane_geometry,
+    get_timestamps,
+    get_tracking_data,
     interpolate_missing_points,
     ortho2geo,
     ortho2local,
     read_geotiff_parameters,
     read_ortho_config_file,
+    report_track_coverage,
+    validate_filtering_config,
 )
 from geotrax.utils import registration
 from geotrax.utils.config_utils import load_config
@@ -534,6 +547,35 @@ def test_geotiff_tiepoint_and_scale_give_an_unskewed_transform():
     assert read_geotiff_parameters(tif) == (127.0, 37.0, 0.1, -0.1, 0.0, 0.0)
 
 
+def test_geotiff_tiepoint_away_from_the_corner_is_moved_back_to_it():
+    tif = SimpleNamespace(tag_v2={33922: (100, 50, 0, 127.0, 37.0, 0), 33550: (0.01, 0.02, 0)})
+    assert read_geotiff_parameters(tif) == pytest.approx((126.0, 38.0, 0.01, -0.02, 0.0, 0.0))
+
+
+def test_an_explicit_tif_source_creates_the_missing_png(tmp_path):
+    """The registration reads the .png, so --geo-source metadata-tif must create it like the detection does."""
+    cv2.imwrite(str(tmp_path / 'A.tif'), np.full((8, 8, 3), 7, dtype=np.uint8))
+    assert get_geo_params_source('metadata-tif', tmp_path, 'A', logger) == 'metadata-tif'
+    assert get_orthophoto(tmp_path, 'A', logger)[0, 0].tolist() == [7, 7, 7]
+
+
+@pytest.mark.parametrize('source, named', [
+    ('metadata-tif', 'A.tif'), ('text-file', 'A.txt'), ('center-text-file', 'A_center.txt'),
+])
+def test_an_explicit_geo_source_without_its_file_exits_with_a_message(tmp_path, caplog, source, named):
+    with pytest.raises(SystemExit):
+        get_ortho_parameters(tmp_path, 'A', source, None, logger)
+    assert named in caplog.text
+
+
+@pytest.mark.parametrize('content', ['', '126.6\n', '126.6 37.4 1e-7\n', '126.6 37.4 1e-7 north\n', '126.6 37.4\n1e-7 -1e-7\n'])
+def test_an_incomplete_parameter_file_exits_with_a_message(tmp_path, caplog, content):
+    (tmp_path / 'A.txt').write_text(content)
+    with pytest.raises(SystemExit):
+        get_ortho_parameters(tmp_path, 'A', 'text-file', None, logger)
+    assert 'must hold at least 4 numbers' in caplog.text
+
+
 def test_geotiff_without_georeferencing_tags_returns_none():
     assert read_geotiff_parameters(SimpleNamespace(tag_v2={33922: (0, 0, 0, 1, 2, 0)})) is None
 
@@ -602,3 +644,188 @@ def test_check_crs_stops_when_wgs84_parameters_are_not_degrees(fresh_crs_warning
 def test_check_crs_warns_that_a_projected_source_crs_fills_latitude_with_northings(fresh_crs_warnings, caplog):
     _check((4140000.0, 300000.0), source='epsg:32652', target='epsg:32652')
     assert any('Latitude/Longitude columns will hold its coordinates' in r.getMessage() for r in caplog.records)
+
+
+# --- input files -------------------------------------------------------------
+
+def test_an_unreadable_orthophoto_or_master_frame_exits_with_a_message(tmp_path, caplog):
+    (tmp_path / 'A.png').write_bytes(b'not an image')
+    for read in (lambda: get_orthophoto(tmp_path, 'A', logger), lambda: get_master_frame(tmp_path, tmp_path, 'A', logger)):
+        caplog.clear()
+        with pytest.raises(SystemExit) as exc:
+            read()
+        assert exc.value.code == 1
+        assert 'not a readable image' in caplog.text
+
+
+def test_a_tif_orthophoto_is_converted_to_png(tmp_path):
+    image = np.arange(300, dtype=np.uint8).reshape(10, 10, 3)
+    cv2.imwrite(str(tmp_path / 'A.tif'), image)
+    assert get_geo_params_source(None, tmp_path, 'A', logger) == 'metadata-tif'
+    assert np.array_equal(cv2.imread(str(tmp_path / 'A.png')), image)
+    assert sorted(f.name for f in tmp_path.iterdir()) == ['A.png', 'A.tif']
+
+
+def test_an_unreadable_tif_leaves_no_png(tmp_path):
+    (tmp_path / 'A.tif').write_bytes(b'not an image')
+    with pytest.raises(SystemExit):
+        get_geo_params_source(None, tmp_path, 'A', logger)
+    assert [f.name for f in tmp_path.iterdir()] == ['A.tif']
+
+
+def _timestamps(tmp_path, content, frames):
+    (tmp_path / 'A1.csv').write_text(content)
+    return get_timestamps(tmp_path / 'A1.mp4', np.array(frames), logger).tolist()
+
+
+def test_timestamps_follow_the_frame_numbers(tmp_path):
+    log = 'frame,timestamp,lat\n0,2022-10-07 08:00:00.000,1\n1,2022-10-07 08:00:00.033,1\n3,2022-10-07 08:00:00.100,1\n'
+    assert _timestamps(tmp_path, log, [3, 0, 2, 0]) == [
+        '2022-10-07 08:00:00.100', '2022-10-07 08:00:00.000', '0000-00-00 00:00:00.000', '2022-10-07 08:00:00.000']
+
+
+def test_numeric_timestamps_keep_their_digits_next_to_missing_frames(tmp_path):
+    assert _timestamps(tmp_path, 'frame,timestamp\n0,1665129133\n1,1665129134\n', [0, 1, 2]) == [
+        '1665129133', '1665129134', '0000-00-00 00:00:00.000']
+
+
+def test_timestamps_use_the_first_of_duplicate_log_entries(tmp_path, caplog):
+    assert _timestamps(tmp_path, 'frame,timestamp\n0,a\n0,b\n1,c\n', [0, 1]) == ['a', 'c']
+    assert 'more than once' in caplog.text
+
+
+def test_a_flight_log_without_rows_counts_as_none(tmp_path):
+    assert _timestamps(tmp_path, 'frame,timestamp\n', [0, 1]) == []
+
+
+def test_a_flight_log_without_the_needed_columns_exits(tmp_path, caplog):
+    with pytest.raises(SystemExit):
+        _timestamps(tmp_path, 'Frame,time\n0,1\n', [0])
+    assert "lacks a 'frame' or 'timestamp' column" in caplog.text
+
+
+@pytest.mark.parametrize('content', ['', '\n'])
+def test_an_empty_flight_log_file_counts_as_none(tmp_path, content):
+    assert _timestamps(tmp_path, content, [0, 1]) == []
+
+
+def test_an_earlier_result_next_to_the_video_is_not_read_as_a_flight_log(tmp_path):
+    assert _timestamps(tmp_path, 'Vehicle_ID,Timestamp,Vehicle_Class\n1,x,0\n', [0, 1]) == []
+
+
+@pytest.mark.parametrize('absolute', [False, True])
+def test_georeferencing_refuses_to_overwrite_the_flight_log(tmp_path, caplog, absolute):
+    """Before anything is read or registered: the tracks file does not even exist here."""
+    flight_log = tmp_path / 'A1.csv'
+    flight_log.write_text('frame,timestamp\n0,a\n')
+    config = load_config('default', logger)
+    config['output']['folder'] = str(tmp_path) if absolute else '.'
+    loaded = {'georef': config['georef'], 'main': config}
+    with patch('geotrax.georeference.load_config_all', return_value=loaded), pytest.raises(SystemExit) as exc:
+        georeference(argparse.Namespace(source=tmp_path / 'A1.mp4'), logger)
+    assert exc.value.code == 1
+    assert 'would overwrite its flight log' in caplog.text
+    assert flight_log.read_text() == 'frame,timestamp\n0,a\n'
+
+
+# --- lane segmentation ---------------------------------------------------------
+
+def _segmentation(tmp_path, *labels):
+    """Write 10-px-wide lanes side by side, one per (section, lane) label, and load them."""
+    rows = [f'{section},{lane},{10 * i},0,{10 * i},10,{10 * i + 10},10,{10 * i + 10},0' for i, (section, lane) in enumerate(labels)]
+    (tmp_path / 'A.csv').write_text('\n'.join(['Section,Lane,tlx,tly,blx,bly,brx,bry,trx,try', *rows]) + '\n')
+    return get_road_section_lane_geometry(tmp_path, tmp_path, 'A', logger)
+
+
+def test_section_labels_are_kept_as_written(tmp_path):
+    """The last point is off the road; its missing label must not turn '11' into 11.0."""
+    segmentation = _segmentation(tmp_path, ('11', 1), ('NA', 2), ('01', 1), ('1_2', 3), ('', 4))
+    section, lane = assign_road_section_lane(np.array([5.0, 15, 25, 35, 45, 95]), np.full(6, 5.0), segmentation)
+    assert section[:4].tolist() == ['11', 'NA', '01', '1_2']
+    assert pd.isna(section[4]) and pd.isna(section[5])
+    assert lane[:5].tolist() == [1, 2, 1, 3, 4] and np.isnan(lane[5])
+
+
+@pytest.mark.parametrize('labels', [[('1_1', 1), ('1_2', 2)], [('11', 1), ('12', 2)]])
+def test_reading_the_labels_as_text_keeps_the_registration_caches(tmp_path, labels):
+    """The caches store a hash of this table's CSV text."""
+    segmentation = _segmentation(tmp_path, *labels)
+    assert segmentation.to_csv(index=False) == pd.read_csv(tmp_path / 'A.csv').to_csv(index=False)
+
+
+@pytest.mark.parametrize('lanes, invalid', [([1, 2], None), ([1, ''], None), (['1', 'L2'], 'L2')])
+def test_a_text_lane_label_warns_before_the_registration(tmp_path, caplog, lanes, invalid):
+    check_lane_numbers(_segmentation(tmp_path, *(('1_1', lane) for lane in lanes)), 'A', logger)
+    assert (f"must be integers; found '{invalid}'" in caplog.text) is (invalid is not None)
+
+
+@pytest.mark.parametrize('x, stops', [([5.0, 95.0], False), ([5.0, 15.0], True)])
+def test_a_text_lane_label_only_stops_when_a_vehicle_is_on_that_lane(tmp_path, caplog, x, stops):
+    segmentation = _segmentation(tmp_path, ('1_1', 1), ('1_1', 'shoulder'))
+    _, lane = assign_road_section_lane(np.array(x), np.full(2, 5.0), segmentation)
+    if not stops:
+        check_lane_numbers(segmentation, 'A', logger, assigned=lane)
+        return
+    with pytest.raises(SystemExit) as exc:
+        check_lane_numbers(segmentation, 'A', logger, assigned=lane)
+    assert exc.value.code == 1
+    assert "found 'shoulder'" in caplog.text
+
+
+def test_a_location_without_segmentation_has_no_lanes_to_check():
+    check_lane_numbers(pd.DataFrame(), 'A', logger)
+
+
+# --- settings and single rows --------------------------------------------------
+
+def _filtering(**filtering):
+    return {'filtering': {'filter_type': 'gaussian', 'kernel_size': 14, **filtering}}
+
+
+@pytest.mark.parametrize('filtering', [
+    {'filter_type': 'median'}, {'kernel_size': 0}, {'kernel_size': -3}, {'kernel_size': None}, {'kernel_size': True},
+    {'filter_type': 'savgol', 'kernel_size': 1}, {'filter_type': 'savgol', 'kernel_size': 4.5},
+])
+def test_an_invalid_speed_filter_is_refused_before_the_registration(caplog, filtering):
+    with pytest.raises(SystemExit) as exc:
+        validate_filtering_config(_filtering(**filtering), logger)
+    assert exc.value.code == 1
+    assert 'cfg -> georef -> filtering' in caplog.text
+
+
+@pytest.mark.parametrize('filter_type, kernel_size', [
+    ('gaussian', 14), ('gaussian', 1), ('gaussian', 0.5), ('savgol', 2), ('savgol', 3), ('savgol', 14), ('savgol', 5.0)])
+def test_every_accepted_speed_filter_runs(filter_type, kernel_size):
+    validate_filtering_config(_filtering(filter_type=filter_type, kernel_size=kernel_size), logger)
+    assert len(apply_filter(np.arange(20.0), kernel_size, filter_type)) == 20
+
+
+def test_a_point_in_two_polygons_takes_both_labels_from_the_first():
+    segmentation = pd.DataFrame(
+        [['junction', np.nan, 0, 0, 0, 10, 10, 10, 10, 0], ['1_1', 2, 5, 0, 5, 10, 20, 10, 20, 0]],
+        columns=['Section', 'Lane', 'tlx', 'tly', 'blx', 'bly', 'brx', 'bry', 'trx', 'try'])
+    section, lane = assign_road_section_lane(np.array([15.0, 7.0, 2.0, 50.0]), np.full(4, 5.0), segmentation)
+    assert section[:3].tolist() == ['1_1', 'junction', 'junction'] and pd.isna(section[3])
+    assert lane[0] == 2 and np.isnan(lane[1:].astype(float)).all()
+
+
+def test_a_tracks_file_with_a_single_row_is_read(tmp_path):
+    (tmp_path / 'results').mkdir()
+    (tmp_path / 'results' / 'A1.txt').write_text('3,7,1,2,3,4,5,6,7,8,2,0.9,4.5,1.8\n')
+    track_id, frame_num, bbox, x_stab, *_ = get_tracking_data(tmp_path / 'A1.mp4', logger)
+    assert (track_id.tolist(), frame_num.tolist(), bbox.shape, x_stab.tolist()) == ([7], [3], (1, 4), [5.0])
+
+
+@pytest.mark.parametrize('content', [None, 'frame,timestamp\n'])
+def test_a_missing_flight_log_is_reported_with_its_consequence(tmp_path, caplog, content):
+    if content:
+        (tmp_path / 'A1.csv').write_text(content)
+    assert get_timestamps(tmp_path / 'A1.mp4', np.array([0]), logger).size == 0
+    assert "no 'Timestamp' column" in caplog.text and 'geotrax aggregate' in caplog.text
+
+
+def test_missing_inliers_are_explained_by_the_kind_of_cache(caplog):
+    with caplog.at_level(logging.INFO):
+        report_track_coverage(np.array([0.0]), np.array([0.0]), {'master -> ortho': None}, (0, 0, 1, 1, 0, 0),
+                              'epsg:4326', 'epsg:5186', 'A', {}, logger)
+    assert 'before v1.8.0' not in caplog.text and "'A.txt'" in caplog.text

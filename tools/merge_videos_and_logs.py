@@ -163,11 +163,13 @@ from __future__ import annotations
 import argparse
 import logging
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
 import numpy as np
 
+from geotrax.utils.file_utils import atomic_output, is_sidecar_file
 from geotrax.utils.flight_log import (
     DEFAULT_JUMP_MS,
     ClipLog,
@@ -181,8 +183,13 @@ from geotrax.utils.logging_utils import setup_logger
 
 
 def _is_input_video(path: Path, video_ext: str, output_stem: str) -> bool:
-    """Return True for a per-flight video file, excluding previously merged outputs (<output_stem>.*)."""
-    return path.is_file() and path.suffix.lower() == video_ext.lower() and path.stem != output_stem
+    """Return True for a per-flight video file.
+
+    Merged outputs (<output_stem>.*) and the hidden temporary file of a merge that was killed are not, nor
+    are the '._*' files that macOS writes on some drives, such as the exFAT card of a drone.
+    """
+    is_merged = path.stem == output_stem or path.name.startswith(f'.{output_stem}.')
+    return path.is_file() and path.suffix.lower() == video_ext.lower() and not is_merged and not is_sidecar_file(path)
 
 
 def find_session_dirs(source_dir: Path, video_ext: str, output_stem: str, logger: logging.Logger) -> list[Path]:
@@ -265,7 +272,11 @@ def merge_videos(
     dry_run: bool,
     logger: logging.Logger,
 ) -> bool:
-    """Concatenate video_files into output_path using ffmpeg stream-copy."""
+    """Concatenate video_files into output_path using ffmpeg stream-copy.
+
+    The video is written under a temporary name first: a partial file left by a failed merge would be
+    taken for a finished one by the next run, and an earlier merge is only replaced by a complete one.
+    """
     if output_path.exists() and not overwrite:
         logger.info(f"Merged video already exists at '{output_path}'; skipping (use --overwrite to force).")
         return True
@@ -289,22 +300,22 @@ def merge_videos(
             f.write(f"file {_concat_quote(video)}\n")
 
     try:
-        result = subprocess.run([
-            'ffmpeg', '-loglevel', 'error', '-y',
-            '-f', 'concat', '-safe', '0',
-            '-i', str(manifest_path),
-            '-codec', 'copy',
-            str(output_path),
-        ])
+        with atomic_output(output_path, keep_suffix=True) as tmp_path:
+            subprocess.run([
+                'ffmpeg', '-loglevel', 'error', '-y',
+                '-f', 'concat', '-safe', '0',
+                '-i', str(manifest_path),
+                '-codec', 'copy',
+                str(tmp_path),
+            ], check=True)
+    except subprocess.CalledProcessError as e:
+        logger.error(f"ffmpeg failed (exit code {e.returncode}) while merging video.")
+        return False
     finally:
         manifest_path.unlink(missing_ok=True)
 
-    if result.returncode == 0:
-        logger.notice(f"Merged video saved to '{output_path}'.")
-        return True
-    else:
-        logger.error(f"ffmpeg failed (exit code {result.returncode}) while merging video.")
-        return False
+    logger.notice(f"Merged video saved to '{output_path}'.")
+    return True
 
 
 def _concat_quote(path: Path) -> str:
@@ -411,6 +422,7 @@ def main() -> None:
 
     ext_lower = args.video_ext.lstrip('.').lower()
 
+    failed = []
     for session_dir in session_dirs:
         rel = session_dir.relative_to(source_dir)
         out_dir = output_root / rel
@@ -428,12 +440,19 @@ def main() -> None:
         output_srt = out_dir / f'{args.output_stem}.srt'
 
         video_files = [v for v, _ in pairs]
-        merge_videos(video_files, output_video, args.overwrite, args.dry_run, logger)
+        merged = merge_videos(video_files, output_video, args.overwrite, args.dry_run, logger)
 
         if any(srt is not None for _, srt in pairs):
-            merge_srt_files(pairs, output_srt, args.overwrite, args.dry_run, args.jump_ms, logger)
+            merged = merge_srt_files(pairs, output_srt, args.overwrite, args.dry_run, args.jump_ms, logger) and merged
         else:
             logger.warning("No SRT flight logs found in this session; only the video will be merged.")
+        if not merged:
+            failed.append(session_dir)
+
+    if failed:
+        listed = '\n  '.join(str(session_dir) for session_dir in failed)
+        logger.error(f"{len(failed)} session(s) could not be merged completely:\n  {listed}")
+        sys.exit(1)
 
 
 if __name__ == '__main__':
