@@ -191,17 +191,30 @@ def process_file(file: Path, ortho_folder: Path | None, data_at_location_id: dic
     if not config['args'].aggregate or (df_geo is not None and 'Drone_ID' in df_geo.columns):
         plot_data((df_img, df_geo), (filepath_img, filepath_geo, filepath_ortho, filepath_seg), coordinates, config, logger)
     else:
-        aggregate_data(file, df_img, df_geo, location_id, data_at_location_id, filepath_img, filepath_geo, coordinates, filepath_ortho, filepath_seg)
+        label = source_label(file, config['args'].input)
+        aggregate_data(label, df_img, df_geo, location_id, data_at_location_id, filepath_img, filepath_geo, coordinates, filepath_ortho, filepath_seg)
 
 
-def aggregate_data(file: Path, df_img: pd.DataFrame, df_geo: pd.DataFrame, location_id: str, data_at_location_id: dict, filepath_img: Path, filepath_geo: Path, coordinates: tuple, filepath_ortho: Path, filepath_seg: Path) -> None:
+def source_label(file: Path, input_path: Path) -> str:
     """
-    Aggregate data for a specific location ID.
+    Name a file in the plots of its location: its path below the input folder, without the suffix.
+
+    For a file lying directly in the input folder that is its stem. Videos in nested folders may share
+    a stem (e.g. 'D1/AM1/A1' and 'D2/AM1/A1'), which alone would merge their vehicles.
+    """
+    folder = input_path if input_path.is_dir() else input_path.parent
+    path = file.relative_to(folder) if file.is_relative_to(folder) else file
+    return path.with_suffix('').as_posix()
+
+
+def aggregate_data(label: str, df_img: pd.DataFrame, df_geo: pd.DataFrame, location_id: str, data_at_location_id: dict, filepath_img: Path, filepath_geo: Path, coordinates: tuple, filepath_ortho: Path, filepath_seg: Path) -> None:
+    """
+    Aggregate data for a specific location ID, with the vehicle IDs made unique by the file's label.
     """
     if df_img is not None:
-        df_img['Vehicle_ID'] = file.stem + '_' + df_img['Vehicle_ID'].astype(str)
+        df_img['Vehicle_ID'] = label + '_' + df_img['Vehicle_ID'].astype(str)
     if df_geo is not None:
-        df_geo['Vehicle_ID'] = file.stem + '_' + df_geo['Vehicle_ID'].astype(str)
+        df_geo['Vehicle_ID'] = label + '_' + df_geo['Vehicle_ID'].astype(str)
 
     if location_id not in data_at_location_id:
         data_at_location_id[location_id] = {
@@ -351,23 +364,26 @@ def determine_files_to_process(input_path: Path, skip_filenames_with: list, logg
     In a directory, the videos and result files lying directly in it are plotted, leaving out CSV
     files without trajectories (flight logs lie next to the videos), text files that hold no tracks,
     and the '._*' files that macOS writes on some drives. ``videos``, when given, replaces the videos
-    found there: a batch run covers nested folders and applies exclusions of its own. The results of a
-    listed video are plotted with it, so where the output folder is the directory itself they are not
-    listed a second time.
+    found there: a batch run covers nested folders and applies exclusions of its own, on top of the
+    filenames to skip. The results of a listed video are plotted with it, so where the output folder is
+    the directory itself they are not listed a second time.
     """
     if not input_path.exists():
         logger.critical(f"File or directory '{input_path}' not found.")
         sys.exit(1)
 
+    def is_skipped(file: Path) -> bool:
+        return any(word in file.stem for word in skip_filenames_with or [])
+
     files = [input_path]
     if input_path.is_dir():
         files = [f for f in input_path.iterdir() if f.suffix.lower() in VIDEO_FORMATS or f.suffix in RESULTS_FORMATS]
-        files = [f for f in files if not is_sidecar_file(f) and not any(word in f.stem for word in skip_filenames_with or [])]
+        files = [f for f in files if not is_sidecar_file(f) and not is_skipped(f)]
         files = [f for f in files if f.suffix != '.csv' or is_trajectory_csv(f)]
         files = [f for f in files if f.suffix != '.txt' or is_tracks_file(f)]
         found_videos = [f for f in files if f.suffix.lower() in VIDEO_FORMATS]
         results = [f for f in files if f.suffix.lower() not in VIDEO_FORMATS]
-        videos = found_videos if videos is None else list(videos)
+        videos = found_videos if videos is None else [v for v in videos if not is_skipped(v)]
         covered = {build_result_path(v, kind, output_cfg).resolve() for v in videos for kind in ('processed', 'georeferenced')}
         files = sorted([f for f in results if f.resolve() not in covered] + videos)
         if len(files) == 0:
@@ -790,7 +806,9 @@ def plot_kinematics_for_vehicle_id(df: pd.DataFrame, filepath: Path, config: dic
     Plot the speed and acceleration for the specified vehicle ID.
 
     Points with an undefined timestamp (frames missing from the flight log) have no place on the
-    time axis and are left out; without any valid timestamp, the frame number is the axis.
+    time axis and are left out; without any valid timestamp, the frame number is the axis. The
+    Local_Time of an aggregated dataset has no date, so for a vehicle with points in both the last and
+    the first hour of the day, the latter are taken to be past midnight.
     """
     args = config['args']
     df = df.copy()
@@ -805,6 +823,10 @@ def plot_kinematics_for_vehicle_id(df: pd.DataFrame, filepath: Path, config: dic
         times = pd.to_datetime(vehicle['Timestamp'], errors='coerce', format='mixed')
     elif 'Local_Time' in vehicle.columns:
         times = pd.to_datetime(vehicle['Local_Time'], format='%H:%M:%S.%f')
+        if (times.dt.hour == 23).any():
+            times += pd.to_timedelta((times.dt.hour == 0).astype(int), unit='D')
+        times = times.sort_values(kind='stable')
+        vehicle = vehicle.loc[times.index]
     else:
         times = pd.Series(pd.NaT, index=vehicle.index)
     defined = times.notna()

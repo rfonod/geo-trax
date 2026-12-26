@@ -282,6 +282,7 @@ def georeference(args: argparse.Namespace, logger: logging.Logger) -> None:
 
     pbar.set_postfix_str('assigning road sections')
     road_section, lane_number = assign_road_section_lane(x_stab_ortho, y_stab_ortho, ortho_segmentation)
+    check_lane_numbers(ortho_segmentation, location_id, logger, assigned=lane_number)
     pbar.update()
 
     pbar.set_postfix_str('saving results')
@@ -699,21 +700,29 @@ def get_road_section_lane_geometry(ortho_folder: Path, segmentation_folder: Path
         return pd.DataFrame()
 
 
-def check_lane_numbers(ortho_segmentation: pd.DataFrame, location_id: str, logger: logging.Logger) -> None:
+def check_lane_numbers(ortho_segmentation: pd.DataFrame, location_id: str, logger: logging.Logger,
+                       assigned: np.ndarray | None = None) -> None:
     """
-    Exit when a lane of the segmentation file is not numbered, before any registration runs.
+    Warn about lanes of the segmentation file that are not numbered, or exit when a vehicle is on one.
 
-    Lane_Number holds integers, so such a label could only fail once a vehicle is found on that lane,
-    after all other steps. An empty cell is allowed and leaves Lane_Number empty.
+    Lane_Number holds integers, so such a label is harmless until a trajectory point lies on that lane.
+    The file is therefore checked without ``assigned`` before any registration runs, which only warns,
+    and the lanes ``assigned`` to the points are checked once they are known. An empty cell is allowed
+    and leaves Lane_Number empty.
     """
     if ortho_segmentation.empty:
         return
-    lanes = ortho_segmentation.iloc[:, 1]
+    lanes = ortho_segmentation.iloc[:, 1] if assigned is None else pd.Series(assigned)
     invalid = lanes[lanes.notna() & ~np.isfinite(pd.to_numeric(lanes, errors='coerce'))]
-    if not invalid.empty:
-        logger.critical(f"Lane numbers in the segmentation file of location '{location_id}' must be integers; "
-                        f"found {', '.join(repr(str(lane)) for lane in invalid.unique()[:5])}.")
-        sys.exit(1)
+    if invalid.empty:
+        return
+    message = (f"Lane numbers in the segmentation file of location '{location_id}' must be integers; "
+               f"found {', '.join(repr(str(lane)) for lane in invalid.unique()[:5])}")
+    if assigned is None:
+        logger.warning(f"{message}. Georeferencing stops if a vehicle is on such a lane.")
+        return
+    logger.critical(f"{message} on a lane with vehicles.")
+    sys.exit(1)
 
 
 def create_polygon(row: pd.Series) -> Polygon:

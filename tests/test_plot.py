@@ -124,6 +124,11 @@ def test_the_videos_of_a_batch_run_replace_those_in_the_folder(tmp_path):
     assert files == [tmp_path / 'B1.csv', nested]
 
 
+def test_the_videos_of_a_batch_run_are_skipped_by_name_too(tmp_path):
+    videos = [tmp_path / 'D1' / 'A1.mp4', tmp_path / 'D1' / 'A1_test.mp4']
+    assert determine_files_to_process(tmp_path, ['test'], logger, videos=videos) == videos[:1]
+
+
 def test_a_folder_scan_leaves_out_text_files_without_tracks(tmp_path):
     (tmp_path / 'notes.txt').write_text('flown on Monday\n')
     (tmp_path / 'empty.txt').touch()
@@ -149,6 +154,17 @@ def test_a_location_that_cannot_be_plotted_does_not_stop_the_others():
         failed = handle_aggregation({'A': data, 'B': data}, {'args': argparse.Namespace(id=0)}, MagicMock())
     assert failed == ['A']
     assert plot_data.call_count == 2
+
+
+def test_clips_of_the_same_name_in_nested_folders_keep_their_vehicles_apart(tmp_path):
+    data = {}
+    config = _config(aggregate=True, input=tmp_path)
+    for clip in ('A2.mp4', 'D1/AM1/A1.mp4', 'D2/AM1/A1.mp4'):
+        df = pd.DataFrame({'Vehicle_ID': [1]})
+        with patch('geotrax.plot.get_filepaths', return_value=(None, tmp_path / 'A1.csv', None, None, 'A')), \
+                patch('geotrax.plot.read_trajectory_data', return_value=(None, df, (None, None))):
+            process_file(tmp_path / clip, None, data, config, logger)
+    assert pd.concat(data['A']['df_geo_list'])['Vehicle_ID'].tolist() == ['A2_1', 'D1/AM1/A1_1', 'D2/AM1/A1_1']
 
 
 def test_an_empty_folder_exits(tmp_path):
@@ -248,6 +264,9 @@ def _plotted_axis(columns, caplog):
     ({'Timestamp': [UNDEFINED, '2022-10-07 08:00:01.000', '2022-10-07 08:00:02.000', UNDEFINED]}, [0, 1], 'Elapsed time [s]'),
     ({'Timestamp': [UNDEFINED] * 2, 'Frame_Number': [4, 5]}, [4, 5], 'Frame #'),
     ({'Local_Time': ['08:00:00.000', '08:00:00.250']}, [0, 0.25], 'Elapsed time [s]'),
+    ({'Local_Time': ['23:59:59.500', '00:00:00.000', '00:00:00.500']}, [0, 0.5, 1], 'Elapsed time [s]'),
+    ({'Local_Time': ['00:00:00.000', '00:00:00.500', '23:59:59.500']}, [0, 0.5, 1], 'Elapsed time [s]'),
+    ({'Local_Time': ['00:00:00.000', '00:00:00.500']}, [0, 0.5], 'Elapsed time [s]'),
     ({'Frame_Number': [4, 5]}, [4, 5], 'Frame #'),
     ({'Timestamp': [UNDEFINED] * 2}, None, None),
 ])

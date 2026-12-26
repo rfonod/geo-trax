@@ -754,15 +754,22 @@ def test_reading_the_labels_as_text_keeps_the_registration_caches(tmp_path, labe
 
 
 @pytest.mark.parametrize('lanes, invalid', [([1, 2], None), ([1, ''], None), (['1', 'L2'], 'L2')])
-def test_a_text_lane_label_stops_before_the_registration(tmp_path, caplog, lanes, invalid):
-    segmentation = _segmentation(tmp_path, *(('1_1', lane) for lane in lanes))
-    if invalid is None:
-        check_lane_numbers(segmentation, 'A', logger)
+def test_a_text_lane_label_warns_before_the_registration(tmp_path, caplog, lanes, invalid):
+    check_lane_numbers(_segmentation(tmp_path, *(('1_1', lane) for lane in lanes)), 'A', logger)
+    assert (f"must be integers; found '{invalid}'" in caplog.text) is (invalid is not None)
+
+
+@pytest.mark.parametrize('x, stops', [([5.0, 95.0], False), ([5.0, 15.0], True)])
+def test_a_text_lane_label_only_stops_when_a_vehicle_is_on_that_lane(tmp_path, caplog, x, stops):
+    segmentation = _segmentation(tmp_path, ('1_1', 1), ('1_1', 'shoulder'))
+    _, lane = assign_road_section_lane(np.array(x), np.full(2, 5.0), segmentation)
+    if not stops:
+        check_lane_numbers(segmentation, 'A', logger, assigned=lane)
         return
     with pytest.raises(SystemExit) as exc:
-        check_lane_numbers(segmentation, 'A', logger)
+        check_lane_numbers(segmentation, 'A', logger, assigned=lane)
     assert exc.value.code == 1
-    assert f"must be integers; found '{invalid}'" in caplog.text
+    assert "found 'shoulder'" in caplog.text
 
 
 def test_a_location_without_segmentation_has_no_lanes_to_check():

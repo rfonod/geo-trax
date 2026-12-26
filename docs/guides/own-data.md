@@ -117,7 +117,7 @@ Section,Lane,tlx,tly,blx,bly,brx,bry,trx,try
 ```
 
 - `Section`: the road-section label written to `Road_Section`, any text. Avoid `NA`, `null` and similar words, which `geotrax aggregate` and most other programs read as an empty cell.
-- `Lane`: the lane number written to `Lane_Number`, an integer. `geotrax georeference` stops at a label that is not a number.
+- `Lane`: the lane number written to `Lane_Number`, an integer. `geotrax georeference` stops if a vehicle is on a lane whose label is not a number.
 - `tlx` to `try`: the top-left, bottom-left, bottom-right and top-right corners of the lane, in pixels of `A.png`.
 
 <figure markdown="span">
