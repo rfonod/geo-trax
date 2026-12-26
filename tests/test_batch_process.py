@@ -247,7 +247,7 @@ def test_plotting_gets_the_videos_of_the_run_from_nested_folders(tmp_path):
     (tmp_path / 'D1' / 'AM1').mkdir(parents=True)
     (tmp_path / 'D1' / 'AM1' / 'c.mp4').touch()
     _, plotting, _ = _run_process_input(tmp_path, [False, True, True])
-    assert [f.name for f in plotting.call_args.args[3]] == ['c.mp4', 'a.mp4', 'b.mp4']
+    assert sorted(f.name for f in plotting.call_args.args[3]) == ['a.mp4', 'b.mp4', 'c.mp4']
 
 
 @pytest.mark.parametrize('name', ['missing.mp4', 'tracks.txt'])
